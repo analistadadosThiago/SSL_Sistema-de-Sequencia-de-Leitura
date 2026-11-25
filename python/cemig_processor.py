@@ -25,6 +25,10 @@ from xml.sax.saxutils import escape as xml_escape
 
 import openpyxl
 import pandas as pd
+try:
+    import pdfplumber
+except ImportError:  # pragma: no cover
+    pdfplumber = None  # type: ignore[assignment]
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.table import Table, TableStyleInfo
@@ -146,6 +150,378 @@ def classify_tipo_from_rz_ul_lv(rz_ul_lv: str) -> str:
 
 class CemigValidationError(ValueError):
     """Erro claro de validação quando a planilha de entrada não segue o layout CEMIG."""
+
+
+class PdfConversionError(CemigValidationError):
+    """Erro claro de validação/conversão quando o arquivo PDF não possui tabela extraível ou não segue o layout esperado."""
+
+
+_REQUIRED_MATRIZ_PDF_HEADERS: list[tuple[str, tuple[str, ...]]] = [
+    ("Unidade", ("unidade",)),
+    ("Medidor", ("medidor",)),
+    ("T. Reg", ("t. reg", "t.reg", "t reg")),
+    ("OC", ("oc",)),
+    ("Data", ("data",)),
+    ("Hora", ("hora",)),
+    ("Leit. Ant.", ("leit. ant", "leit ant")),
+    ("Leit. Exec", ("leit. exec", "leit exec")),
+    ("Qtd Dig.", ("qtd dig", "qtd. dig")),
+    ("Apres.", ("apres.", "apres")),
+]
+
+
+def _is_pdf_bytes(file_bytes: bytes, filename: str = "") -> bool:
+    if filename.lower().strip().endswith(".pdf"):
+        return True
+    return len(file_bytes) >= 5 and file_bytes[:5] == b"%PDF-"
+
+
+def _extract_pdf_tables_with_pdfplumber(
+    pdf_bytes: bytes, filename: str
+) -> tuple[list[list[list[str]]], list[list[list[tuple[float, str]]]]]:
+    if not pdf_bytes:
+        raise PdfConversionError(
+            f"Arquivo PDF vazio (0 bytes): {filename}. Envie um arquivo .pdf válido."
+        )
+    if not pdf_bytes[:5].startswith(b"%PDF-"):
+        raise PdfConversionError(
+            f"O arquivo enviado ({filename}) não possui assinatura %PDF- válida."
+        )
+    if pdfplumber is None:
+        raise PdfConversionError(
+            "Biblioteca pdfplumber não instalada no ambiente Python para conversão de PDF."
+        )
+    table_grids: list[list[list[str]]] = []
+    page_token_rows: list[list[list[tuple[float, str]]]] = []
+    total_text_chars = 0
+    total_images = 0
+
+    try:
+        with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
+            for page in pdf.pages:
+                total_images += len(getattr(page, "images", []) or [])
+                words = page.extract_words(keep_blank_chars=False, use_text_flow=False) or []
+                for w in words:
+                    total_text_chars += len((w.get("text") or "").strip())
+
+                raw_tables = page.extract_tables() or []
+                for tbl in raw_tables:
+                    cleaned_tbl = [
+                        [(cell or "").replace("\n", " ").strip() for cell in row]
+                        for row in tbl
+                        if row and any((cell or "").strip() for cell in row)
+                    ]
+                    if cleaned_tbl:
+                        table_grids.append(cleaned_tbl)
+
+                # Agrupar words por linha Y para fallback e mapeamento posicional do relatório CEMIG
+                sorted_words = sorted(words, key=lambda w: (round(float(w["top"]), 1), float(w["x0"])))
+                row_buckets: list[dict[str, Any]] = []
+                for w in sorted_words:
+                    top = float(w["top"])
+                    txt = (w.get("text") or "").strip()
+                    if not txt:
+                        continue
+                    if row_buckets and abs(row_buckets[-1]["y"] - top) <= 3.0:
+                        row_buckets[-1]["items"].append(w)
+                    else:
+                        row_buckets.append({"y": top, "items": [w]})
+
+                rows_tokens: list[list[tuple[float, str]]] = []
+                for bkt in row_buckets:
+                    items = sorted(bkt["items"], key=lambda w: float(w["x0"]))
+                    merged: list[list[Any]] = []
+                    for it in items:
+                        x0 = float(it["x0"])
+                        x1 = float(it["x1"])
+                        txt = (it.get("text") or "").strip()
+                        if merged and (x0 - merged[-1][1]) <= 3.8:
+                            merged[-1][2] = f"{merged[-1][2]} {txt}".strip()
+                            merged[-1][1] = max(merged[-1][1], x1)
+                        else:
+                            merged.append([x0, x1, txt])
+                    rows_tokens.append([(m[0], m[2]) for m in merged])
+                if rows_tokens:
+                    page_token_rows.append(rows_tokens)
+    except PdfConversionError:
+        raise
+    except Exception as exc:
+        raise PdfConversionError(
+            f"Não foi possível extrair a tabela do PDF ({filename}): {exc}"
+        ) from exc
+
+    if total_text_chars == 0:
+        if total_images > 0:
+            raise PdfConversionError(
+                "Não foi possível extrair a tabela do PDF. Verifique se o PDF contém uma tabela de texto (não escaneada). Para PDFs escaneados, realize OCR antes da importação."
+            )
+        raise PdfConversionError(
+            "Não foi possível extrair a tabela do PDF. Verifique se o PDF contém uma tabela de texto (não escaneada)."
+        )
+
+    return table_grids, page_token_rows
+
+
+def _extract_matriz_pdf_to_010_grid(
+    pdf_bytes: bytes, filename: str = "Matriz.pdf"
+) -> list[list[str]]:
+    print(f"[PDF] Arquivo: {filename}, {len(pdf_bytes)} bytes, card: matriz")
+    _, page_token_rows = _extract_pdf_tables_with_pdfplumber(pdf_bytes, filename)
+    all_lines = [
+        " ".join(txt for _, txt in row)
+        for page_rows in page_token_rows
+        for row in page_rows
+    ]
+    full_norm = _norm(" | ".join(all_lines))
+    for _, aliases in _REQUIRED_MATRIZ_PDF_HEADERS:
+        if not any(al in full_norm for al in aliases):
+            raise PdfConversionError(
+                "O PDF enviado não parece ser o relatório 'Seqüência de Leitura Executada' da CEMIG."
+            )
+
+    anchors: dict[int, float] = {}
+    for page_rows in page_token_rows:
+        for row in page_rows:
+            joined = _norm(" ".join(t for _, t in row))
+            if not (
+                ("unidade" in joined and "medidor" in joined)
+                or ("cliente" in joined and "endereco" in joined)
+                or "consumidora" in joined
+            ):
+                continue
+            for x, tok in row:
+                nt = _norm(tok).rstrip(":").strip()
+                mapping = {
+                    "unidade": 0, "consumidora": 0, "cliente": 0,
+                    "medidor": 1, "t. reg": 2, "t.reg": 2, "t reg": 2,
+                    "oc": 3, "c": 4, "data": 5, "hora": 6, "endereco": 6,
+                    "a exec.": 7, "a exec": 7, "exec.": 8, "exec": 8,
+                    "imp.": 11, "imp": 11, "apres.": 12, "apres": 12,
+                    "qtd dig.": 12, "qtd dig": 12, "qtd. dig.": 12,
+                }
+                if nt in mapping and mapping[nt] not in anchors:
+                    anchors[mapping[nt]] = x
+                elif nt.startswith("leit. ant") or nt.startswith("leit ant"):
+                    anchors.setdefault(9, x)
+                elif nt.startswith("leit. exec") or nt.startswith("leit exec"):
+                    anchors.setdefault(10, x)
+
+    if len(anchors) < 6:
+        raise PdfConversionError(
+            "O PDF enviado não parece ser o relatório 'Seqüência de Leitura Executada' da CEMIG."
+        )
+
+    anchor_items = sorted(anchors.items(), key=lambda kv: kv[1])
+
+    def closest_col(x: float) -> int:
+        return min(anchor_items, key=lambda kv: abs(x - kv[1]))[0]
+
+    grid: list[list[str]] = []
+    for page_rows in page_token_rows:
+        for row in page_rows:
+            out_row = [""] * 13
+            joined = _norm(" ".join(t for _, t in row))
+            if (
+                "cemig distribuicao" in joined
+                or "sequencia de leitura executada" in joined
+                or joined.startswith("unidade de leitura")
+                or joined.startswith("leiturista")
+                or "tipo de leitura" in joined
+                or joined.startswith("data inicio")
+                or "data termino" in joined
+                or joined.startswith("contrato")
+                or ("contrato" in joined and "mes/ano" in joined)
+            ):
+                left_tokens = []
+                for _, txt in row:
+                    if re.match(r"^pag\.\s*\d+/\d+", _norm(txt)):
+                        out_row[11] = txt
+                    else:
+                        left_tokens.append(txt)
+                left_txt = " ".join(left_tokens).strip()
+                ul_m = re.search(r"Unidade\s+de\s+Leitura:\s*([^\s]+)", left_txt, re.I)
+                leit_m = re.search(r"Leiturista:\s*([^\s]+)", left_txt, re.I)
+                if ul_m and joined.startswith("unidade de leitura"):
+                    out_row[0] = f"Unidade de Leitura: {ul_m.group(1)}"
+                elif leit_m and joined.startswith("leiturista"):
+                    out_row[0] = f"Leiturista: {leit_m.group(1)}"
+                elif left_txt:
+                    out_row[0] = left_txt
+                if any(c != "" for c in out_row):
+                    grid.append(out_row)
+                continue
+
+            if "unidade" in joined and "medidor" in joined:
+                grid.append([
+                    "Unidade", "Medidor", "T. Reg", "OC", "C", "Data",
+                    "Hora", "A Exec.", "Exec.", "Leit. Ant.", "Leit. Exec", "Imp.", "Apres.",
+                ])
+                continue
+            if joined == "consumidora":
+                out_row[0] = "Consumidora"
+                grid.append(out_row)
+                continue
+            if "cliente" in joined and "endereco" in joined:
+                out_row[0] = "Cliente"
+                out_row[6] = "Endereço"
+                out_row[12] = "Qtd Dig."
+                grid.append(out_row)
+                continue
+
+            for x, txt in row:
+                col_idx = closest_col(x)
+                out_row[col_idx] = f"{out_row[col_idx]} {txt}".strip() if out_row[col_idx] else txt
+            if any(c != "" for c in out_row):
+                grid.append(out_row)
+
+    matriz_cols = [
+        "Unidade", "Medidor", "T. Reg", "OC", "C", "Data", "Hora",
+        "A Exec.", "Exec.", "Leit. Ant.", "Leit. Exec", "Imp.", "Apres.",
+    ]
+    print(f"[PDF] Tabelas extraídas: {len(page_token_rows)}")
+    print(f"[PDF] Linhas iniciais: {len(grid)}, colunas: {matriz_cols}")
+    print("[PDF] Rotina VBA equivalente aplicada: layout_010_matriz")
+    print(f"[PDF] Linhas finais: {len(grid)}, colunas: {matriz_cols}")
+    return grid
+
+
+def _extract_aux_pdf_raw_grid(
+    pdf_bytes: bytes, kind: str, filename: str
+) -> list[list[str]]:
+    print(f"[PDF] Arquivo: {filename}, {len(pdf_bytes)} bytes, card: {kind}")
+    try:
+        table_grids, page_token_rows = _extract_pdf_tables_with_pdfplumber(pdf_bytes, filename)
+
+        raw_rows: list[list[str]] = []
+        if table_grids:
+            for tbl in table_grids:
+                raw_rows.extend(tbl)
+            tables_count = len(table_grids)
+        else:
+            # Alinhar âncoras X globalmente entre todas as páginas sem borda
+            all_rows = [row for page_rows in page_token_rows for row in page_rows]
+            anchors_x: list[float] = []
+            for row in all_rows:
+                for x, _ in row:
+                    if not anchors_x or all(abs(x - ax) > 6.5 for ax in anchors_x):
+                        anchors_x.append(x)
+            anchors_x.sort()
+            if len(anchors_x) >= 2:
+                for row in all_rows:
+                    cells = [""] * len(anchors_x)
+                    for x, txt in row:
+                        idx = min(range(len(anchors_x)), key=lambda i: abs(x - anchors_x[i]))
+                        cells[idx] = f"{cells[idx]} {txt}".strip() if cells[idx] else txt
+                    if any(c != "" for c in cells):
+                        raw_rows.append(cells)
+            elif kind in ("consistencia", "fotos"):
+                for row in all_rows:
+                    line_txt = " ".join(txt.strip() for _, txt in row if txt.strip()).strip()
+                    if line_txt:
+                        raw_rows.append([line_txt])
+            tables_count = len(page_token_rows)
+
+        raw_max_cols = max((len(r) for r in raw_rows), default=0)
+        looks_like_single_col_aux = (
+            kind in ("consistencia", "fotos")
+            and len(raw_rows) > 0
+            and any(re.search(r"\bmedidor\b|[A-Za-z]{3}\s*\d{6,12}", " ".join(r), re.I) for r in raw_rows)
+        )
+        if not raw_rows or (raw_max_cols < 2 and not looks_like_single_col_aux):
+            raise PdfConversionError(
+                "A tabela do PDF não pôde ser lida corretamente. Verifique se o PDF contém uma tabela de texto com pelo menos 2 colunas."
+            )
+
+        max_cols = max(raw_max_cols, 2)
+        initial_cols = [f"Col{i + 1}" for i in range(max_cols)]
+        print(f"[PDF] Tabelas extraídas: {tables_count}")
+        print(f"[PDF] Linhas iniciais: {len(raw_rows)}, colunas: {initial_cols}")
+        return [r + [""] * (max_cols - len(r)) for r in raw_rows]
+    except PdfConversionError:
+        raise
+    except Exception as exc:
+        raise PdfConversionError(
+            f"A tabela do PDF não pôde ser lida corretamente. Detalhe ({filename}): {exc}"
+        ) from exc
+
+
+def _extract_aux_pdf_to_pair_grid(
+    pdf_bytes: bytes, kind: str, filename: str
+) -> list[list[str]]:
+    raw_rows = _extract_aux_pdf_raw_grid(pdf_bytes, kind, filename)
+    df = pd.DataFrame(raw_rows, dtype=str).fillna("")
+    rows_before = len(df)
+
+    if kind == "consistencia":
+        print("[PDF] Rotina VBA equivalente aplicada: Sub Consistencia()")
+        if df.shape[1] > 0:
+            df = df.drop(df.columns[0], axis=1)
+        if df.shape[1] > 1:
+            df = df.drop(df.columns[1 : min(10, df.shape[1])], axis=1)
+        if df.shape[1] > 2:
+            df = df.drop(df.columns[2 : min(5, df.shape[1])], axis=1)
+        if len(df) >= 4:
+            df = df.drop(df.index[2:4]).reset_index(drop=True)
+        df = df.drop_duplicates(keep="first").reset_index(drop=True)
+        df = df.iloc[:, :2] if df.shape[1] >= 2 else df
+    elif kind == "nosb":
+        print("[PDF] Rotina VBA equivalente aplicada: Sub nosb()")
+        if df.shape[1] > 0:
+            df = df.drop(df.columns[0], axis=1)
+        if df.shape[1] > 1:
+            df = df.drop(df.columns[1 : min(7, df.shape[1])], axis=1)
+        if df.shape[1] > 2:
+            df = df.drop(df.columns[2:3], axis=1)
+        df = df.drop_duplicates(keep="first").reset_index(drop=True)
+        df = df.iloc[:, :2] if df.shape[1] >= 2 else df
+    else:
+        print("[PDF] Rotina VBA equivalente aplicada: Sub Fotos()")
+        if df.shape[1] > 0:
+            df = df.drop(df.columns[0], axis=1)
+        if df.shape[1] > 1:
+            df = df.drop(df.columns[1 : min(10, df.shape[1])], axis=1)
+        df = df.iloc[:, :2] if df.shape[1] >= 2 else df
+        pairs = []
+        ok_count = 0
+        for idx, row_vals in enumerate(df.values.tolist()):
+            col_a = str(row_vals[0]).strip() if len(row_vals) > 0 else ""
+            col_b = str(row_vals[1]).strip() if len(row_vals) > 1 else ""
+            if not col_a:
+                continue
+            if idx == 0 and _is_aux_header_row(col_a, col_b):
+                pairs.append([col_a, col_b or "Fotos"])
+            else:
+                pairs.append([col_a, "OK"])
+                ok_count += 1
+        df = pd.DataFrame(pairs, dtype=str)
+
+    out_rows = [
+        [str(row[0]).strip() if len(row) > 0 else "", str(row[1]).strip() if len(row) > 1 else ""]
+        for row in df.values.tolist()
+        if (len(row) > 0 and str(row[0]).strip()) or (len(row) > 1 and str(row[1]).strip())
+    ]
+
+    if kind == "consistencia":
+        print(
+            f"[PDF-Consistencia] linhas antes: {rows_before}, linhas depois: {len(out_rows)}, colunas: [A,B], destino: Filtros D/E"
+        )
+    elif kind == "nosb":
+        print(
+            f"[PDF-Nosb] linhas antes: {rows_before}, linhas depois: {len(out_rows)}, colunas: [A,B], destino: Filtros G/H"
+        )
+    else:
+        print(
+            f"[PDF-Fotos] linhas antes: {rows_before}, linhas depois: {len(out_rows)}, colunas: [A,B], preenchidas com OK: {ok_count}, destino: Filtros J/K"
+        )
+
+    col_labels = (
+        ["D (Consistencia)", "E (Valor)"]
+        if kind == "consistencia"
+        else (["G (Nosb)", "H (Valor)"] if kind == "nosb" else ["J (Fotos)", "K (OK)"])
+    )
+    print(f"[PDF] Linhas finais: {len(out_rows)}, colunas: {col_labels}")
+    return out_rows
+
 
 
 @dataclass
@@ -741,14 +1117,20 @@ def parte_tres_relatorio_final(
     p3_jk: dict[str, str] = {}
 
     if planilha3_grid is not None:
-        for row in planilha3_grid[:50000]:
+        for r_i, row in enumerate(planilha3_grid[:50000]):
             if len(row) >= 2 and row[0].strip() and _norm(row[0]) != "rz_ul_lv" and row[0].strip() not in p3_ab:
                 p3_ab[row[0].strip()] = row[1].strip()
-            if len(row) >= 5 and row[3].strip() and _norm(row[3]) != "consistencia" and row[3].strip() not in p3_de:
+            if (
+                r_i > 0
+                and len(row) >= 5
+                and row[3].strip()
+                and _norm(row[3]) not in ("consistencia", "medidor", "cons. medio", "cons medio")
+                and row[3].strip() not in p3_de
+            ):
                 p3_de[row[3].strip()] = row[4].strip()
             if len(row) >= 8 and row[6].strip() and _norm(row[6]) != "nosb" and row[6].strip() not in p3_gh:
                 p3_gh[row[6].strip()] = row[7].strip()
-            if len(row) >= 11 and row[9].strip() and _norm(row[9]) != "fotos" and row[9].strip() not in p3_jk:
+            if len(row) >= 11 and row[9].strip() and _norm(row[9]) not in ("fotos", "medidor") and row[9].strip() not in p3_jk:
                 p3_jk[row[9].strip()] = row[10].strip()
     else:
         for u, m in ul_matr_pairs:
@@ -849,24 +1231,1460 @@ def _is_aux_header_row(col_a: str, col_b: str) -> bool:
     return False
 
 
+def _clean_aux_string(raw: str) -> str:
+    txt = re.sub(r"[\u200B-\u200D\uFEFF\u00AD\r\n\t]+", " ", str(raw or ""))
+    txt = txt.replace("\u00A0", " ")
+    return re.sub(r"\s+", " ", txt).strip()
+
+
+def _is_page_noise_row(row: list[str]) -> bool:
+    joined = " ".join(_norm(c) for c in row)
+    if not joined.strip():
+        return True
+    if (
+        "cemig distribuicao" in joined
+        or re.search(r"\bpag\.\s*\d+\s*/", joined) is not None
+        or "unidade de leitura final" in joined
+    ):
+        return True
+    return False
+
+
+def _clean_nosb_grid(
+    raw_grid: list[list[str]], from_pdf: bool
+) -> tuple[Optional[str], list[tuple[str, str]]]:
+    cleaned_grid = [[_clean_aux_string(c) for c in r] for r in raw_grid]
+    max_cols = max((len(r) for r in cleaned_grid), default=0)
+
+    hdr_row = -1
+    key_col = 0
+    val_col = 1
+    col_b_header: Optional[str] = None
+
+    val_keywords = (
+        "cod. ocor", "cod ocor", "ocor", "simulacao", "nosb",
+        "imp", "valor", "resultado", "status", "descricao",
+    )
+    for r_idx, row in enumerate(cleaned_grid):
+        for c_idx, cell in enumerate(row):
+            nc = _norm(cell)
+            if (nc == "medidor" or nc.startswith("medidor")) and not re.search(r"\d", cell):
+                matched_val = -1
+                for c2 in range(len(row)):
+                    if c2 == c_idx:
+                        continue
+                    nv = _norm(row[c2])
+                    if nv and any(kw in nv for kw in val_keywords):
+                        matched_val = c2
+                        break
+                if matched_val < 0:
+                    for c2 in range(c_idx + 1, len(row)):
+                        if row[c2] != "":
+                            matched_val = c2
+                            break
+                if matched_val < 0 and max_cols >= 9 and c_idx == 1:
+                    matched_val = 8
+                if matched_val >= 0:
+                    hdr_row = r_idx
+                    key_col = c_idx
+                    val_col = matched_val
+                    col_b_header = row[matched_val] or "Cod. Ocor. Imp."
+                    break
+        if hdr_row >= 0:
+            break
+
+    if hdr_row >= 0:
+        start_idx = hdr_row + 1
+    else:
+        if max_cols >= 9:
+            key_col = 1
+            val_col = 8
+        first_non_empty_idx = next(
+            (
+                idx for idx, r in enumerate(cleaned_grid)
+                if (r[key_col] if key_col < len(r) else "") != ""
+                or (r[val_col] if val_col < len(r) else "") != ""
+            ),
+            -1,
+        )
+        if first_non_empty_idx >= 0:
+            f_a = cleaned_grid[first_non_empty_idx][key_col] if key_col < len(cleaned_grid[first_non_empty_idx]) else ""
+            f_b = cleaned_grid[first_non_empty_idx][val_col] if val_col < len(cleaned_grid[first_non_empty_idx]) else ""
+            if _is_aux_header_row(f_a, f_b):
+                start_idx = first_non_empty_idx + 1
+                col_b_header = f_b or "Cod. Ocor. Imp."
+            else:
+                start_idx = first_non_empty_idx
+                col_b_header = "Valor"
+        else:
+            start_idx = 0
+            col_b_header = "Cod. Ocor. Imp."
+
+    is_wide = max_cols >= 9 and key_col == 1 and val_col >= 6
+    seen: set[tuple[str, str]] = set()
+    rows: list[tuple[str, str]] = []
+
+    for row in cleaned_grid[start_idx:]:
+        if _is_page_noise_row(row):
+            continue
+        a = _clean_aux_string(row[key_col] if key_col < len(row) else "")
+        if is_wide:
+            b_raw = row[val_col] if val_col < len(row) else ""
+        else:
+            b_raw = row[val_col] if val_col < len(row) else next(
+                (x for x in row[key_col + 1 :] if x != ""), ""
+            )
+        b = _clean_aux_string(b_raw)
+
+        if a == "" and b == "":
+            continue
+        if _norm(a) == "medidor":
+            continue
+        if a == "":
+            continue
+
+        key = (a, b)
+        if key not in seen:
+            seen.add(key)
+            rows.append(key)
+
+    if from_pdf and len(rows) == 0:
+        raise PdfConversionError("Tabela não encontrada no PDF. Verifique o arquivo.")
+
+    print(
+        f"[NOSB] Linhas lidas: {len(raw_grid)}. Linhas após limpeza e deduplicação: {len(rows)}. Colunas: [Medidor, Cod. Ocor. Imp.]"
+    )
+    print(
+        f"[DIAG] Planilha auxiliar Nosb: {len(rows)} linhas carregadas (cabeçalho={'sim' if (hdr_row >= 0 or col_b_header != 'Valor') else 'não'})"
+    )
+    return (col_b_header or "Cod. Ocor. Imp."), rows
+
+
+_NON_METER_3LETTER_PREFIXES = {
+    "RUA", "AVE", "CEP", "CPF", "TEL", "FAX", "DOC", "PAG", "LOT", "EST", "ROD", "FAZ",
+    "TRA", "PCA", "MOD", "CON", "OBS", "MOT", "DIF", "END", "INS",
+}
+
+
+def _is_real_meter_id(val: str) -> bool:
+    t = _clean_aux_string(val)
+    return re.match(r"^[a-zA-Z]{2,}[a-zA-Z0-9_-]*\d{3,}", t) is not None
+
+
+def _normalize_consistencia_medidor_cell(val: str) -> str:
+    t = _clean_aux_string(val)
+    if not t:
+        return ""
+    m_attached = re.match(r"^(?:\d[\d.\-/]*\s*)?([A-Za-z]{2,4}\d{5,12})(?:\s+.*)?$", t)
+    if m_attached:
+        code = m_attached.group(1)
+        if code[:3].upper() not in _NON_METER_3LETTER_PREFIXES and re.match(r"^(cx|ap|cs)\d", code, re.I) is None:
+            return code
+    m_split = re.match(r"^(?:\d[\d.\-/]*\s+)*([A-Za-z]{3})\s+(\d{6,12})(?:\s+.*)?$", t)
+    if m_split and m_split.group(1).upper() not in _NON_METER_3LETTER_PREFIXES:
+        return f"{m_split.group(1)}{m_split.group(2)}"
+    return t
+
+
+def _split_consistencia_glued_cell(raw: str) -> Optional[tuple[str, str]]:
+    t = _clean_aux_string(raw)
+    if not t:
+        return None
+    m_attached = re.match(r"^(?:\d[\d.\-/]*\s*)?([A-Za-z]{2,4}\d{5,12})\s+(.+)$", t)
+    if m_attached:
+        code = m_attached.group(1)
+        if code[:3].upper() not in _NON_METER_3LETTER_PREFIXES and re.match(r"^(cx|ap|cs)\d", code, re.I) is None:
+            return code, m_attached.group(2).strip()
+    m_split = re.match(r"^(?:\d[\d.\-/]*\s+)*([A-Za-z]{3})\s+(\d{6,12})\s+(.+)$", t)
+    if m_split and m_split.group(1).upper() not in _NON_METER_3LETTER_PREFIXES:
+        return f"{m_split.group(1)}{m_split.group(2)}", m_split.group(3).strip()
+    return None
+
+
+def _normalize_consistencia_motivo_text(raw: str) -> str:
+    t = _clean_aux_string(raw)
+    if not t:
+        return ""
+    t = re.sub(r"\b(consumo\s+)m[ií?\-\s]+n[ií]mo\b", r"\1mínimo", t, flags=re.I)
+    t = re.sub(r"\bLiga\?\?o\b", "Ligação", t)
+    t = re.sub(r"\bliga\?\?o\b", "ligação", t)
+    return t
+
+
+def _looks_like_consistencia_address(val: str) -> bool:
+    norm = _norm(val)
+    if not norm:
+        return False
+    return re.match(
+        r"^(rua|av\.?|avenida|travessa|alameda|praca|estrada|rodovia|fazenda|sitio|loteamento|condominio)\b",
+        norm,
+    ) is not None
+
+
+def _apply_consistencia_vba_col_deletes(grid: list[list[str]]) -> list[list[str]]:
+    out: list[list[str]] = []
+    for r in grid:
+        row = list(r)
+        del row[0:1]
+        del row[1:10]
+        del row[2:]
+        out.append(row)
+    return out
+
+
+def _clean_consistencia_grid(
+    raw_grid: list[list[str]], from_pdf: bool
+) -> tuple[Optional[str], list[tuple[str, str]]]:
+    working_grid = [[_clean_aux_string(c) for c in r] for r in raw_grid]
+    raw_max_cols = max((len(r) for r in working_grid), default=0)
+
+    print(f"[CONSISTENCIA] Linhas lidas: {len(raw_grid)}.")
+    before_sample = [[c for c in r if c != ""] for r in working_grid if any(c != "" for c in r)][:8]
+    print(f"[CONSISTENCIA] Antes da limpeza (amostra): {before_sample}")
+
+    has_signal_1col = any(
+        re.search(r"\bmedidor\b|[A-Za-z]{3}\s*\d{6,12}", " ".join(r), re.I) for r in working_grid
+    )
+    if from_pdf and (len(raw_grid) == 0 or (raw_max_cols < 2 and not has_signal_1col)):
+        raise PdfConversionError("A tabela do PDF não pôde ser lida corretamente.")
+
+    if from_pdf and all(sum(1 for c in r if c != "") <= 1 for r in working_grid):
+        rebuilt: list[list[str]] = []
+        for r in working_grid:
+            only = next((c for c in r if c != ""), "")
+            if not only:
+                rebuilt.append(["", ""])
+                continue
+            if re.match(r"^medidor\s+(motivo|observac)", _norm(only), re.I):
+                rest = re.sub(r"^medidor\s+", "", only, flags=re.I).strip()
+                rebuilt.append(["Medidor", rest or "Motivo"])
+                continue
+            glued = _split_consistencia_glued_cell(only)
+            if glued:
+                meter, trailing = glued
+                rebuilt.append([meter, trailing if re.search(r"[a-zA-Z]{2,}", trailing) else ""])
+                continue
+            if (
+                re.match(r"^\d{4,6}$", only)
+                or (
+                    re.match(r"^[a-zA-Z]", only)
+                    and not re.match(r"^[A-Za-z]{3}\d{6,12}$", only)
+                    and not re.match(r"^cons\.?\s*m[eé]dio$", _norm(only), re.I)
+                    and not re.match(r"^medidor$", _norm(only), re.I)
+                )
+            ):
+                rebuilt.append(["", only])
+            else:
+                rebuilt.append([only, ""])
+        working_grid = rebuilt
+
+    def is_medidor_text(norm_cell: str, raw_cell: str) -> bool:
+        if not norm_cell or re.search(r"\d", raw_cell):
+            return False
+        return (
+            norm_cell == "medidor"
+            or norm_cell.startswith("medidor")
+            or re.search(r"\binstalac[ao]+\s+medidor\b", norm_cell) is not None
+        )
+
+    def is_cons_medio_text(norm_cell: str, raw_cell: str) -> bool:
+        if not norm_cell or re.search(r"\d", raw_cell):
+            return False
+        return (
+            norm_cell in ("cons. medio", "cons medio", "consumo medio")
+            or norm_cell.startswith("cons. medio")
+            or norm_cell.startswith("cons medio")
+        )
+
+    if not from_pdf and raw_max_cols >= 13:
+        header_scan = working_grid[:60]
+        has_medidor_col_b = any(
+            len(r) > 1 and is_medidor_text(_norm(r[1]), r[1])
+            for r in header_scan
+        )
+        col_l_header_norm = " ".join(
+            _norm(r[11]) if len(r) > 11 else "" for r in header_scan
+        )
+        col_l_is_non_motivo = (
+            re.search(r"\bcte\b|\bt\.?\s*reg\b|\bdata\b|\bhora\b|\bl\.?\s*max\b", col_l_header_norm)
+            is not None
+        )
+        other_col_has_motivo = any(
+            any(
+                idx >= 2 and idx != 11 and re.search(r"\b(motivo|observac|l\.?\s*min)\b", _norm(cell))
+                for idx, cell in enumerate(r)
+            )
+            for r in header_scan
+        )
+        if has_medidor_col_b and not col_l_is_non_motivo and not other_col_has_motivo:
+            working_grid = _apply_consistencia_vba_col_deletes(working_grid)
+
+    max_cols = max((len(r) for r in working_grid), default=0)
+
+    non_motivo_header_re = re.compile(
+        r"^(cte|t\.?\s*reg|reg|tipo|c|oc|data|hora|leit\.?\s*ant\.?|leit\.?\s*exec\.?|consumo|l\.?\s*min(imo)?|l\.?\s*max(imo)?|l\.?\s*mi|nimo|unidade|instalac[ao]+|consumidora|cliente|endereco|a exec\.?|exec\.?|imp\.?|apres\.?)$"
+    )
+    exact_motivo_headers = {"motivo", "observacao", "consistencia", "retorno consistencia"}
+    partial_motivo_keywords = ("motivo", "observac", "consistenc", "retorno", "descricao", "situacao", "ocorrencia")
+
+    hdr_row = -1
+    key_col = 0
+
+    candidates: list[tuple[int, int, int]] = []
+    def is_strict_meter_code(val: str) -> bool:
+        return re.match(r"^[A-Za-z]{2,4}\d{5,12}$", val) is not None or (
+            not re.search(r"\s", val) and _is_real_meter_id(val)
+        )
+
+    def extract_meter_from_cell(raw: str) -> Optional[str]:
+        c = _clean_aux_string(raw)
+        if not c or _looks_like_consistencia_address(c):
+            return None
+        norm_c = _norm(c)
+        if re.match(r"^(cx|ap|cs)\b", c, re.I) or re.search(r"\bpag\.?\b|\bpagina\b", norm_c):
+            return None
+        glued = _split_consistencia_glued_cell(c)
+        if glued and is_strict_meter_code(glued[0]):
+            return glued[0]
+        norm_m = _normalize_consistencia_medidor_cell(c)
+        if is_strict_meter_code(norm_m):
+            return norm_m
+        return None
+
+    for r_idx, row in enumerate(working_grid[:45]):
+        for c_idx, cell in enumerate(row):
+            nc = _norm(cell)
+            if not is_medidor_text(nc, cell):
+                continue
+            meter_hits = 0
+            neighbor_hits = 0
+            for rr in range(r_idx + 1, min(len(working_grid), r_idx + 60)):
+                cand_val = working_grid[rr][c_idx] if c_idx < len(working_grid[rr]) else ""
+                if extract_meter_from_cell(cand_val) is not None:
+                    meter_hits += 1
+                elif (
+                    (c_idx > 0 and extract_meter_from_cell(working_grid[rr][c_idx - 1]) is not None)
+                    or (c_idx + 1 < len(working_grid[rr]) and extract_meter_from_cell(working_grid[rr][c_idx + 1]) is not None)
+                ):
+                    neighbor_hits += 1
+            score = (
+                (1000 if meter_hits > 0 else (500 if neighbor_hits > 0 else 0))
+                + (50 if nc == "medidor" else 10)
+                + min(meter_hits, 20) * 10
+                + min(neighbor_hits, 20) * 4
+                - r_idx * 2
+            )
+            candidates.append((score, r_idx, c_idx))
+
+    if candidates:
+        candidates.sort(key=lambda x: x[0], reverse=True)
+        _, hdr_row, key_col = candidates[0]
+
+    if hdr_row < 0:
+        for r_idx, row in enumerate(working_grid):
+            for c_idx, cell in enumerate(row):
+                if is_cons_medio_text(_norm(cell), cell):
+                    hdr_row = r_idx
+                    key_col = c_idx
+                    break
+            if hdr_row >= 0:
+                break
+
+    found_medidor_or_cons_header = hdr_row >= 0
+
+    if hdr_row < 0 and max_cols >= 2:
+        best_c = 0
+        best_hits = 0
+        for c_idx in range(max_cols):
+            hits = 0
+            for r_idx in range(min(len(working_grid), 80)):
+                cand_val = working_grid[r_idx][c_idx] if c_idx < len(working_grid[r_idx]) else ""
+                if extract_meter_from_cell(cand_val) is not None:
+                    hits += 1
+            if hits > best_hits:
+                best_hits = hits
+                best_c = c_idx
+        if best_hits > 0:
+            key_col = best_c
+
+    def select_val_col(ref_hdr_row: int, ref_key_col: int) -> tuple[int, str]:
+        if max_cols <= 2:
+            col = 1 if ref_key_col == 0 else 0
+            h = working_grid[ref_hdr_row][col] if (ref_hdr_row >= 0 and col < len(working_grid[ref_hdr_row])) else ""
+            return col, h
+
+        h_start = max(0, ref_hdr_row - 4) if ref_hdr_row >= 0 else 0
+        h_end = min(len(working_grid) - 1, ref_hdr_row + 4) if ref_hdr_row >= 0 else min(len(working_grid) - 1, 10)
+        data_start = ref_hdr_row + 1 if ref_hdr_row >= 0 else 0
+        data_end = min(len(working_grid), data_start + 100)
+
+        best_col = min(ref_key_col + 1, max_cols - 1)
+        best_score = float("-inf")
+        best_hdr_text = ""
+
+        for c_idx in range(ref_key_col + 1, max_cols):
+            score = 0
+            col_hdr_cand = ""
+            penalized = False
+
+            for r_idx in range(h_start, h_end + 1):
+                raw_cell = working_grid[r_idx][c_idx] if c_idx < len(working_grid[r_idx]) else ""
+                nc = _norm(raw_cell)
+                if not nc or re.search(r"\d", raw_cell):
+                    continue
+                if non_motivo_header_re.match(nc) or (
+                    re.search(r"\bl\.?\s*(max(imo)?|ant\.?|atual)\b", nc) is not None
+                    and "motivo" not in nc
+                    and "observac" not in nc
+                ):
+                    score -= 120
+                    penalized = True
+                elif nc in exact_motivo_headers:
+                    score += 120
+                    if not col_hdr_cand or nc in ("motivo", "retorno consistencia"):
+                        col_hdr_cand = raw_cell
+                elif any(kw in nc for kw in partial_motivo_keywords):
+                    score += 60
+                    if not col_hdr_cand:
+                        col_hdr_cand = raw_cell
+
+            for r_idx in range(data_start, data_end):
+                raw_cell = working_grid[r_idx][c_idx] if c_idx < len(working_grid[r_idx]) else ""
+                if not raw_cell:
+                    continue
+                nc = _norm(raw_cell)
+                if (
+                    "leitura confirmada" in nc
+                    or "impedimento de leitura" in nc
+                    or "possibilidade de erro" in nc
+                    or "confirmada e acertada" in nc
+                    or "campo ()" in nc
+                    or nc == "desligado"
+                    or nc.startswith("cons-")
+                    or nc == "faturada"
+                ):
+                    score += 22
+                elif re.match(r"^\d{4,6}$", raw_cell):
+                    score += 6
+                elif (
+                    re.match(r"^(cx|ap|cs)\b", raw_cell, re.I)
+                    or re.match(r"^\d{1,2}/\d{2,4}$", raw_cell)
+                    or _looks_like_consistencia_address(raw_cell)
+                    or raw_cell == "001"
+                ):
+                    score -= 18
+                elif re.search(r"[a-zA-Z]{4,}", raw_cell) and not penalized:
+                    score += 4
+
+            if score > best_score:
+                best_score = score
+                best_col = c_idx
+                fallback_hdr = (
+                    working_grid[ref_hdr_row][c_idx]
+                    if (ref_hdr_row >= 0 and c_idx < len(working_grid[ref_hdr_row]))
+                    else ""
+                )
+                best_hdr_text = col_hdr_cand or fallback_hdr
+
+        return best_col, best_hdr_text
+
+    val_col = 1
+    raw_col_b_header = ""
+
+    if hdr_row >= 0:
+        val_col, raw_col_b_header = select_val_col(hdr_row, key_col)
+    else:
+        first_non_empty_idx = next(
+            (
+                idx for idx, r in enumerate(working_grid)
+                if (r[key_col] if key_col < len(r) else "") != ""
+                or any(r[i] != "" for i in range(key_col + 1, len(r)))
+            ),
+            -1,
+        )
+        if first_non_empty_idx >= 0:
+            val_col, _ = select_val_col(first_non_empty_idx, key_col)
+            f_a = working_grid[first_non_empty_idx][key_col] if key_col < len(working_grid[first_non_empty_idx]) else ""
+            f_b = working_grid[first_non_empty_idx][val_col] if val_col < len(working_grid[first_non_empty_idx]) else ""
+            if _is_aux_header_row(f_a, f_b):
+                hdr_row = first_non_empty_idx
+                raw_col_b_header = f_b
+
+    print(f"[CONSISTENCIA] Cabeçalho encontrado na linha: {hdr_row + 1 if hdr_row >= 0 else 1}.")
+
+    def is_header_or_fragment_b(nb: str) -> bool:
+        return (
+            nb
+            in (
+                "l. min",
+                "l min",
+                "l. max",
+                "l max",
+                "l. minimo",
+                "l minimo",
+                "l. maximo",
+                "l maximo",
+                "l. mi",
+                "nimo",
+                "observacao",
+                "cte",
+            )
+            or (
+                re.search(r"\bl\.?\s*min\b", nb) is not None
+                and re.search(r"\bl\.?\s*(max|ant|atual)\b", nb) is not None
+            )
+            or re.search(r"^l\.?\s*min\b.*\bobservac", nb) is not None
+            or re.search(r"\bpag\.?\s*\d+|\bpagina\s+\d+|\bcontrato\b|\bunidade de leitura\b|\bmes/ano\b", nb)
+            is not None
+        )
+
+    complement_cols: list[tuple[int, bool]] = []
+    if max_cols > 2:
+        hard_blocked_hdr_re = re.compile(
+            r"^(cte|t\.?\s*reg|reg|tipo|c|oc|ml|d|classe|fases|sit|data|hora|leit\.?\s*ant\.?|leit\.?\s*exec\.?|l\.?\s*max(imo)?|l\.?\s*ant\.?|l\.?\s*atual|unidade|instalac[ao]+|consumidora|cliente|endereco|a exec\.?|exec\.?|imp\.?|apres\.?)$"
+        )
+        shared_numeric_hdr_re = re.compile(r"^(consumo|consumos|cons\.?\s*apur\.?|mes/ano)$")
+        h_start = max(0, hdr_row - 3) if hdr_row >= 0 else 0
+        h_end = min(len(working_grid) - 1, hdr_row + 2) if hdr_row >= 0 else 3
+        scan_start = hdr_row + 1 if hdr_row >= 0 else 0
+
+        candidate_adj_cols = [val_col + 1, val_col - 1]
+        if from_pdf:
+            if val_col - 2 > key_col:
+                candidate_adj_cols.append(val_col - 2)
+            if val_col + 2 < max_cols:
+                candidate_adj_cols.append(val_col + 2)
+                if val_col + 3 < max_cols:
+                    candidate_adj_cols.append(val_col + 3)
+
+        val_plus1_blocked_or_unknown = False
+        val_plus2_blocked_or_unknown = False
+        val_minus1_blocked_or_unknown = False
+        for adj_col in candidate_adj_cols:
+            if adj_col <= key_col or adj_col >= max_cols:
+                continue
+            if adj_col == val_col - 2 and val_minus1_blocked_or_unknown:
+                continue
+            if adj_col == val_col + 2 and val_plus1_blocked_or_unknown:
+                continue
+            if adj_col == val_col + 3 and (val_plus1_blocked_or_unknown or val_plus2_blocked_or_unknown):
+                continue
+            adj_has_explicit_min_or_motivo_hdr = False
+            adj_also_had_other_code_hdr = False
+            adj_has_blocked_hdr = False
+            adj_has_shared_numeric_hdr = False
+            adj_has_unknown_hdr = False
+
+            for r in range(h_start, h_end + 1):
+                raw_adj_hdr = working_grid[r][adj_col] if adj_col < len(working_grid[r]) else ""
+                nh = _norm(raw_adj_hdr)
+                if not nh or re.search(r"\d", raw_adj_hdr):
+                    continue
+                if re.search(
+                    r"\bpag\.?\s*\d+|\bpagina\b|\bcemig\b|\bcontrato\b|\brelatorio\b|\bunidade de leitura\b|\bleiturista\b|\bsequencia\b",
+                    nh,
+                ):
+                    continue
+                is_standalone_min_or_motivo = (
+                    nh in ("l. min", "l min", "l. minimo", "l minimo", "l. mi", "nimo")
+                    or nh in exact_motivo_headers
+                )
+                is_mixed_l_min = (
+                    re.search(r"\bl\.?\s*min(imo)?\b", nh) is not None
+                    and re.search(r"\bl\.?\s*(max(imo)?|ant\.?|atual)\b", nh) is None
+                    and "motivo" not in nh
+                    and "observac" not in nh
+                )
+                if is_standalone_min_or_motivo:
+                    adj_has_explicit_min_or_motivo_hdr = True
+                elif is_mixed_l_min:
+                    adj_has_explicit_min_or_motivo_hdr = True
+                    adj_also_had_other_code_hdr = True
+                elif hard_blocked_hdr_re.match(nh) or (
+                    re.search(r"\bl\.?\s*(max(imo)?|ant\.?|atual)\b", nh) is not None
+                    and "motivo" not in nh
+                    and "observac" not in nh
+                ):
+                    adj_has_blocked_hdr = True
+                    break
+                elif shared_numeric_hdr_re.match(nh):
+                    adj_has_shared_numeric_hdr = True
+                else:
+                    adj_has_unknown_hdr = True
+
+            if adj_col == val_col - 1 and (adj_has_blocked_hdr or adj_has_unknown_hdr):
+                val_minus1_blocked_or_unknown = True
+            if adj_col == val_col + 1 and (adj_has_blocked_hdr or adj_has_unknown_hdr):
+                val_plus1_blocked_or_unknown = True
+            if adj_col == val_col + 2 and (adj_has_blocked_hdr or adj_has_unknown_hdr):
+                val_plus2_blocked_or_unknown = True
+            if adj_has_blocked_hdr or adj_has_unknown_hdr:
+                continue
+            if adj_has_shared_numeric_hdr and not adj_has_explicit_min_or_motivo_hdr:
+                continue
+
+            adj_non_empty = 0
+            disjoint = 0
+            reading_or_motivo_shape = 0
+            reading_code_46 = 0
+            for r in range(scan_start, len(working_grid)):
+                v_adj = working_grid[r][adj_col] if adj_col < len(working_grid[r]) else ""
+                v_curr = working_grid[r][val_col] if val_col < len(working_grid[r]) else ""
+                if v_adj != "":
+                    n_adj = _norm(v_adj)
+                    is_repeated_hdr_or_banner = (
+                        re.search(
+                            r"\bpag\.?\s*\d+|\bpagina\b|\bcemig\b|\bcontrato\b|\brelatorio\b|\bunidade de leitura\b|\bleiturista\b|\bsequencia\b",
+                            n_adj,
+                        )
+                        is not None
+                        or is_header_or_fragment_b(n_adj)
+                        or n_adj == "motivo"
+                        or shared_numeric_hdr_re.match(n_adj) is not None
+                        or hard_blocked_hdr_re.match(n_adj) is not None
+                    )
+                    if is_repeated_hdr_or_banner:
+                        continue
+                    is_46 = re.match(r"^\d{4,6}$", v_adj) is not None
+                    is_motivo_shape = (
+                        re.search(r"[a-zA-Z]{3,}", v_adj) is not None
+                        and not re.match(r"^(cx|ap|cs)\b", v_adj, re.I)
+                        and not _looks_like_consistencia_address(v_adj)
+                        and not shared_numeric_hdr_re.match(n_adj)
+                        and not hard_blocked_hdr_re.match(n_adj)
+                    )
+                    if (adj_has_shared_numeric_hdr or adj_also_had_other_code_hdr) and not is_46 and not is_motivo_shape:
+                        continue
+                    adj_non_empty += 1
+                    if v_curr == "":
+                        disjoint += 1
+                    if is_46:
+                        reading_code_46 += 1
+                        reading_or_motivo_shape += 1
+                    elif is_motivo_shape:
+                        reading_or_motivo_shape += 1
+
+            min_ratio_46 = 0.85 if adj_col >= val_col + 2 else 0.7
+            passes_hdr_rule = (
+                adj_has_explicit_min_or_motivo_hdr
+                or (from_pdf and adj_col == val_col + 1)
+                or (adj_non_empty > 0 and reading_code_46 / adj_non_empty >= min_ratio_46)
+            )
+            if (
+                passes_hdr_rule
+                and adj_non_empty > 0
+                and disjoint / adj_non_empty >= 0.8
+                and reading_or_motivo_shape / adj_non_empty >= 0.7
+            ):
+                complement_cols.append(
+                    (adj_col, adj_has_shared_numeric_hdr or adj_also_had_other_code_hdr or adj_col >= val_col + 2)
+                )
+
+    key_complement_cols: list[int] = []
+    if from_pdf and max_cols > 2 and key_col + 1 < val_col:
+        h_start = max(0, hdr_row - 2) if hdr_row >= 0 else 0
+        h_end = min(len(working_grid) - 1, hdr_row + 2) if hdr_row >= 0 else 3
+        max_adj_key_col = min(val_col - 1, key_col + 2)
+        for adj_key_col in range(key_col + 1, max_adj_key_col + 1):
+            has_own_hdr = any(
+                (raw_h := (working_grid[r][adj_key_col] if adj_key_col < len(working_grid[r]) else ""))
+                and (nh := _norm(raw_h))
+                and not re.search(r"\d", raw_h)
+                and not is_cons_medio_text(nh, raw_h)
+                and not re.search(
+                    r"\bpag\.?\s*\d+|\bpagina\b|\bcemig\b|\bcontrato\b|\bunidade de leitura\b|\brelatorio\b|\bleiturista\b",
+                    nh,
+                )
+                for r in range(h_start, h_end + 1)
+            )
+            if has_own_hdr:
+                break
+            scan_start = hdr_row + 1 if hdr_row >= 0 else 0
+            non_empty_cnt = 0
+            small_num_cnt = 0
+            disjoint_cnt = 0
+            for r in range(scan_start, len(working_grid)):
+                v_adj = working_grid[r][adj_key_col] if adj_key_col < len(working_grid[r]) else ""
+                nh_adj = _norm(v_adj)
+                if (
+                    v_adj == ""
+                    or is_cons_medio_text(nh_adj, v_adj)
+                    or re.search(
+                        r"\bpag\.?\s*\d+|\bpagina\b|\bcemig\b|\bcontrato\b|\bunidade de leitura\b|\brelatorio\b|\bleiturista\b",
+                        nh_adj,
+                    )
+                    is not None
+                ):
+                    continue
+                v_key = _clean_aux_string(working_grid[r][key_col] if key_col < len(working_grid[r]) else "")
+                v_key_norm = _normalize_consistencia_medidor_cell(v_key)
+                non_empty_cnt += 1
+                if re.match(r"^\d{1,4}$", v_adj):
+                    small_num_cnt += 1
+                if (
+                    v_key == ""
+                    or (
+                        re.match(r"^[A-Za-z]{3}\d{6,12}$", v_key_norm) is None
+                        and re.match(r"^\d{1,4}$", v_key) is None
+                        and not is_cons_medio_text(_norm(v_key), v_key)
+                    )
+                ):
+                    disjoint_cnt += 1
+            if non_empty_cnt > 0 and small_num_cnt / non_empty_cnt >= 0.85 and disjoint_cnt / non_empty_cnt >= 0.8:
+                key_complement_cols.append(adj_key_col)
+
+    slice_start = hdr_row if hdr_row >= 0 else 0
+    col_a_slice: list[str] = []
+    col_b_slice: list[str] = []
+
+    r_idx = slice_start
+    while r_idx < len(working_grid):
+        row = working_grid[r_idx]
+        joined_row = " ".join(_norm(c) for c in row)
+        key_raw = _clean_aux_string(row[key_col] if key_col < len(row) else "")
+        norm_key_raw = _norm(key_raw)
+        has_row_meter = any(extract_meter_from_cell(cell) is not None for cell in row)
+        is_banner_noise = (
+            "medidor" not in joined_row
+            and not is_cons_medio_text(norm_key_raw, key_raw)
+            and not has_row_meter
+            and (
+                "cemig distribuicao" in joined_row
+                or "unidade de leitura" in joined_row
+                or "relatorio de consistencia" in joined_row
+                or re.search(r"\bpag\.?\s*\d+|\bpagina\s+\d+|\bcontrato\b|^leiturista:", joined_row, re.I) is not None
+                or (
+                    re.search(r"\bcemig\b", joined_row, re.I) is not None
+                    and extract_meter_from_cell(key_raw) is None
+                )
+            )
+        )
+        if any(c != "" for c in row) and is_banner_noise:
+            r_idx += 1
+            continue
+
+        if r_idx > slice_start and hdr_row >= 0 and is_medidor_text(norm_key_raw, key_raw):
+            next1 = working_grid[r_idx + 1] if r_idx + 1 < len(working_grid) else None
+            next2 = working_grid[r_idx + 2] if r_idx + 2 < len(working_grid) else None
+            k1 = _norm(_clean_aux_string(next1[key_col] if next1 and key_col < len(next1) else "")) if next1 is not None else ""
+            v1 = _norm(_clean_aux_string(next1[val_col] if next1 and val_col < len(next1) else "")) if next1 is not None else ""
+            k2_raw = _clean_aux_string(next2[key_col] if next2 and key_col < len(next2) else "") if next2 is not None else ""
+            k2 = _norm(k2_raw) if next2 is not None else ""
+            v2 = _norm(_clean_aux_string(next2[val_col] if next2 and val_col < len(next2) else "")) if next2 is not None else ""
+            if next1 is not None and k1 in ("", "endereco") and (
+                v1 == "observacao" or (v1 == "" and next2 is not None and is_cons_medio_text(k2, k2_raw))
+            ):
+                r_idx += 1
+                if next2 is not None and is_cons_medio_text(k2, k2_raw) and v2 in ("motivo", "", "observacao"):
+                    r_idx += 1
+            elif next1 is not None:
+                k1_raw = _clean_aux_string(next1[key_col] if key_col < len(next1) else "")
+                if is_cons_medio_text(_norm(k1_raw), k1_raw) and v1 in ("motivo", ""):
+                    r_idx += 1
+            r_idx += 1
+            continue
+
+        raw_a = key_raw
+        if extract_meter_from_cell(raw_a) is None and has_row_meter:
+            for offset in range(1, max_cols):
+                cand_indices: list[int] = []
+                if key_col - offset >= 0:
+                    cand_indices.append(key_col - offset)
+                if key_col + offset < max_cols:
+                    cand_indices.append(key_col + offset)
+                recovered: Optional[str] = None
+                for sc in cand_indices:
+                    if sc == val_col or sc >= len(row):
+                        continue
+                    m_found = extract_meter_from_cell(row[sc])
+                    if m_found:
+                        recovered = m_found
+                        break
+                if recovered:
+                    raw_a = recovered
+                    break
+        if key_complement_cols:
+            for comp_key_col in key_complement_cols:
+                comp_a = _clean_aux_string(row[comp_key_col] if comp_key_col < len(row) else "")
+                if re.match(r"^\d{1,4}$", comp_a) and (
+                    raw_a == ""
+                    or (
+                        extract_meter_from_cell(raw_a) is None
+                        and re.match(r"^\d{1,4}$", raw_a) is None
+                        and not is_cons_medio_text(norm_key_raw, raw_a)
+                    )
+                ):
+                    raw_a = comp_a
+                    break
+        raw_b = _normalize_consistencia_motivo_text(row[val_col] if val_col < len(row) else "")
+        if raw_b == "" and complement_cols:
+            for comp_col, strict_only in complement_cols:
+                cand = _normalize_consistencia_motivo_text(row[comp_col] if comp_col < len(row) else "")
+                if cand == "":
+                    continue
+                if strict_only:
+                    cand_norm = _norm(cand)
+                    if re.match(r"^\d{4,6}$", cand) is None and not (
+                        re.search(r"[a-zA-Z]{3,}", cand) is not None
+                        and not re.match(r"^(cx|ap|cs)\b", cand, re.I)
+                        and not _looks_like_consistencia_address(cand)
+                        and re.search(
+                            r"\b(consumo|consumos|mes/ano|l\.?\s*min|l\.?\s*max|l\.?\s*ant|l\.?\s*atual|diferenca|endereco|instalacao)\b",
+                            cand_norm,
+                        )
+                        is None
+                    ):
+                        continue
+                raw_b = cand
+                break
+        if _looks_like_consistencia_address(raw_a):
+            raw_a = ""
+        col_a_slice.append(raw_a)
+        col_b_slice.append(raw_b)
+        r_idx += 1
+
+
+    def is_descriptive_motivo(val: str) -> bool:
+        return val != "" and re.search(r"[a-zA-Z]", val) is not None and re.match(r"^\d+$", val) is None
+
+    def is_valid_consistencia_col_a(val: str) -> bool:
+        if not val:
+            return True
+        norm = _norm(val)
+        if not norm:
+            return False
+        if (
+            _looks_like_consistencia_address(val)
+            or re.match(r"^(cx|ap|cs)\b", val, re.I)
+            or re.match(r"^(cx|ap|cs)\d*$", norm)
+            or re.search(r"\bpag\.?\b|\bpagina\b", norm)
+            or re.match(r"^\d{1,2}/\d{2,4}$", val)
+            or re.match(r"^filtro:", norm)
+            or re.search(
+                r"\b(contrato|unidade de leitura|mes/ano|consumos|cons\.?\s*apur|diferenca|instalacao|l\.?\s*min|l\.?\s*max|l\.?\s*ant|l\.?\s*atual)\b",
+                norm,
+            )
+            or re.match(r"^(l\.?\s*min(imo)?|l\.?\s*max(imo)?|unidade|consumidora|cliente|cte|endereco|data|hora|observacao|relatorio|cemig)\b", norm)
+        ):
+            return False
+        if is_strict_meter_code(val):
+            return True
+        if is_cons_medio_text(norm, val):
+            return True
+        if re.match(r"^\d{1,4}$", val):
+            return True
+        return False
+
+    def is_valid_consistencia_col_b(val: str) -> bool:
+        if not val:
+            return True
+        norm = _norm(val)
+        if not norm:
+            return False
+        if (
+            _looks_like_consistencia_address(val)
+            or re.match(r"^(cx|ap|cs)\b", val, re.I)
+            or re.match(r"^(cx|ap|cs)\d*$", norm)
+            or re.search(r"\bpag\.?\s*\d*|\bpagina\b", norm)
+            or re.search(r"\bcontrato\b|\bunidade de leitura\b", norm)
+            or re.match(r"^\d{1,2}/\d{2,4}$", val)
+            or re.match(r"^filtro:", norm)
+            or is_header_or_fragment_b(norm)
+            or re.match(r"^(l\.?\s*min(imo)?|l\.?\s*max(imo)?|l\.?\s*ant\.?|l\.?\s*atual|unidade|consumidora|cliente|medidor|motivo|consistencia|endereco|diferenca|mes/ano|consumos|cons\.?\s*apur\.?|relatorio|cemig)$", norm)
+        ):
+            return False
+        if re.match(r"^\d+$", val):
+            return re.match(r"^\d{4,6}$", val) is not None
+        return re.search(r"[a-zA-Z]", norm) is not None
+
+    pre_merge_k = 2 if hdr_row >= 0 else 1
+    while pre_merge_k < len(col_a_slice):
+        raw_cur_a = _clean_aux_string(col_a_slice[pre_merge_k])
+        cur_a = raw_cur_a if is_valid_consistencia_col_a(raw_cur_a) else ""
+        cur_b = col_b_slice[pre_merge_k].strip()
+        prev_b = col_b_slice[pre_merge_k - 1].strip()
+        if cur_a != "" or cur_b == "" or prev_b == "":
+            pre_merge_k += 1
+            continue
+        prev_b_norm = _norm(prev_b)
+        cur_b_norm = _norm(cur_b)
+        if is_header_or_fragment_b(prev_b_norm) and cur_b_norm != "nimo":
+            pre_merge_k += 1
+            continue
+        merged = False
+        if re.match(r"^n[ií]mo\.?$", cur_b, re.I) and re.search(r"(?:^|\s)(?:consumo\s+)?m[ií?\-]?$", prev_b, re.I):
+            suffix_dot = "." if cur_b.endswith(".") else ""
+            replaced_b = re.sub(r"m[ií?\-]?$", "mínimo", prev_b, flags=re.I)
+            col_b_slice[pre_merge_k - 1] = f"{replaced_b}{suffix_dot}"
+            merged = True
+        elif (
+            is_descriptive_motivo(prev_b)
+            and prev_b_norm not in ("desligado", "motivo")
+            and cur_b_norm != "desligado"
+            and not is_header_or_fragment_b(cur_b_norm)
+            and re.match(r"^\d+$", cur_b) is None
+            and not is_strict_meter_code(cur_b)
+            and (
+                (prev_b_norm.endswith("consumo") and re.match(r"^m[ií]nimo\.?$", cur_b_norm, re.I) is not None)
+                or (prev_b_norm.endswith("leitura a") and re.match(r"^(maior|menor)\.?$", cur_b_norm, re.I) is not None)
+                or (prev_b_norm.endswith("confirmada em") and re.match(r"^campo\s*\(\)\.?$", cur_b_norm, re.I) is not None)
+                or re.match(
+                    r"^(em\s+campo\s*\(\)|campo\s*\(\)|acertada|leitura\s+a\s+(maior|menor)|consumo\s+m[ií]nimo)\.?$",
+                    cur_b_norm,
+                    re.I,
+                )
+                is not None
+            )
+        ):
+            col_b_slice[pre_merge_k - 1] = f"{prev_b} {cur_b}".strip()
+            merged = True
+        if merged:
+            del col_a_slice[pre_merge_k]
+            del col_b_slice[pre_merge_k]
+            continue
+        pre_merge_k += 1
+
+    if hdr_row >= 0 and len(col_a_slice) > 4:
+        b_idx = 1
+        while b_idx < len(col_a_slice):
+            m_norm = _normalize_consistencia_medidor_cell(col_a_slice[b_idx])
+            if not is_strict_meter_code(m_norm):
+                b_idx += 1
+                continue
+            next_m = b_idx + 1
+            while next_m < len(col_a_slice):
+                cand_norm = _normalize_consistencia_medidor_cell(col_a_slice[next_m])
+                if is_strict_meter_code(cand_norm):
+                    break
+                next_m += 1
+            block_len = next_m - b_idx
+            if block_len > 3:
+                def is_row_effectively_empty(idx: int) -> bool:
+                    ca = _clean_aux_string(col_a_slice[idx])
+                    cb = _clean_aux_string(col_b_slice[idx])
+                    ca_clean = ca if is_valid_consistencia_col_a(ca) else ""
+                    cb_clean = cb if is_valid_consistencia_col_b(cb) else ""
+                    return ca_clean == "" and cb_clean == ""
+
+                has_obs_row = any(
+                    (ca := _clean_aux_string(col_a_slice[j])) is not None
+                    and (cb := _clean_aux_string(col_b_slice[j])) is not None
+                    and (ca if is_valid_consistencia_col_a(ca) else "") == ""
+                    and is_descriptive_motivo(cb if is_valid_consistencia_col_b(cb) else "")
+                    for j in range(b_idx + 1, next_m)
+                )
+                max_empty_allowed = 0 if has_obs_row else 1
+                empty_indices = [j for j in range(b_idx + 1, next_m) if is_row_effectively_empty(j)]
+                to_remove = empty_indices[max_empty_allowed:]
+                for del_idx in reversed(to_remove):
+                    if block_len <= 3:
+                        break
+                    del col_a_slice[del_idx]
+                    del col_b_slice[del_idx]
+                    next_m -= 1
+                    block_len -= 1
+            b_idx = next_m
+
+    if hdr_row >= 0 and len(col_b_slice) >= 3:
+        a2 = _norm(col_a_slice[2] if len(col_a_slice) > 2 else "")
+        b0 = _norm(col_b_slice[0])
+        b1 = _norm(col_b_slice[1])
+        b2 = _norm(col_b_slice[2])
+        def is_motivo_label(n: str) -> bool:
+            return n in exact_motivo_headers or "motivo" in n
+        def is_top_blank_or_sub_hdr(n: str) -> bool:
+            return n == "" or is_header_or_fragment_b(n)
+        a2_is_cons_medio = is_cons_medio_text(a2, col_a_slice[2] if len(col_a_slice) > 2 else "")
+        if is_top_blank_or_sub_hdr(b0) and (
+            is_motivo_label(b2)
+            or (is_top_blank_or_sub_hdr(b1) and a2_is_cons_medio)
+            or (
+                b0 == ""
+                and b1 == ""
+                and not is_strict_meter_code(col_a_slice[2] if len(col_a_slice) > 2 else "")
+                and not is_descriptive_motivo(col_b_slice[2] if len(col_b_slice) > 2 else "")
+            )
+        ):
+            del col_b_slice[0:2]
+            b0_after = _clean_aux_string(col_b_slice[0] if col_b_slice else "")
+            b0_after_norm = _norm(b0_after)
+            if b0_after and (is_motivo_label(b0_after_norm) or is_header_or_fragment_b(b0_after_norm)):
+                raw_col_b_header = b0_after
+        elif is_top_blank_or_sub_hdr(b0) and is_motivo_label(b1) and not a2_is_cons_medio:
+            del col_b_slice[0:1]
+            b0_after = _clean_aux_string(col_b_slice[0] if col_b_slice else "")
+            b0_after_norm = _norm(b0_after)
+            if b0_after and (is_motivo_label(b0_after_norm) or is_header_or_fragment_b(b0_after_norm)):
+                raw_col_b_header = b0_after
+        elif is_top_blank_or_sub_hdr(b0) and is_motivo_label(b1) and a2_is_cons_medio:
+            raw_col_b_header = _clean_aux_string(col_b_slice[1] if len(col_b_slice) > 1 else "") or raw_col_b_header
+            col_b_slice[0] = ""
+            col_b_slice[1] = ""
+
+    norm_raw_b = _norm(raw_col_b_header)
+    col_b_header = (
+        "Motivo"
+        if (not raw_col_b_header or norm_raw_b in ("consistencia", "motivo") or is_header_or_fragment_b(norm_raw_b))
+        else raw_col_b_header
+    )
+
+    start_data_idx = 1 if hdr_row >= 0 else 0
+    max_slice_len = max(len(col_a_slice), len(col_b_slice))
+    extracted_pairs: list[list[str]] = []
+
+    for idx in range(start_data_idx, max_slice_len):
+        raw_a = col_a_slice[idx] if idx < len(col_a_slice) else ""
+        b = _normalize_consistencia_motivo_text(col_b_slice[idx] if idx < len(col_b_slice) else "")
+        a = _clean_aux_string(raw_a)
+        if a == "" and b == "":
+            continue
+
+        glued_a = _split_consistencia_glued_cell(a)
+        if glued_a:
+            a, trailing = glued_a
+            if b == "" and re.search(r"[a-zA-Z]{2,}", trailing):
+                b = _normalize_consistencia_motivo_text(trailing)
+        else:
+            a = _normalize_consistencia_medidor_cell(a)
+
+        if a == "" and b != "":
+            glued_b = _split_consistencia_glued_cell(b)
+            if glued_b:
+                a, trailing = glued_b
+                b = _normalize_consistencia_motivo_text(trailing) if re.search(r"[a-zA-Z]{2,}", trailing) else ""
+            elif is_strict_meter_code(b):
+                a = b
+                b = ""
+
+        na = _norm(a)
+        nb = _norm(b)
+        if not re.search(r"\d", a) and na == "medidor" and (nb in ("", "motivo", "cte", "observacao") or "consistencia" in nb):
+            continue
+
+        if len(extracted_pairs) == 0 and re.match(r"^filtro:", a, re.I):
+            continue
+
+        if a != "" and not is_valid_consistencia_col_a(a):
+            a = ""
+            if raw_max_cols <= 2 and re.match(r"^\d+$", b):
+                b = ""
+
+        a_is_blank_or_small_counter = a == "" or re.match(r"^\d{1,4}$", a) is not None
+        if a_is_blank_or_small_counter and re.match(r"^n[ií]mo\.?$", b.strip(), re.I):
+            if extracted_pairs and re.search(r"(?:^|\s)(?:consumo\s+)?m[ií?\-]?$", extracted_pairs[-1][1].strip(), re.I):
+                suffix_dot = "." if b.strip().endswith(".") else ""
+                extracted_pairs[-1][1] = re.sub(r"m[ií?\-]?$", "mínimo", extracted_pairs[-1][1].strip(), flags=re.I) + suffix_dot
+            if a == "":
+                continue
+            b = ""
+        if a_is_blank_or_small_counter and b != "" and extracted_pairs and extracted_pairs[-1][1] != "":
+            prev_norm = _norm(extracted_pairs[-1][1])
+            b_trim = b.strip()
+            b_norm = _norm(b_trim)
+            prev_is_descriptive = is_descriptive_motivo(extracted_pairs[-1][1]) and prev_norm != "desligado"
+            is_known_motivo_continuation = (
+                (prev_norm.endswith("consumo") and re.match(r"^m[ií]nimo\.?$", b_norm, re.I) is not None)
+                or (prev_norm.endswith("leitura a") and re.match(r"^(maior|menor)\.?$", b_norm, re.I) is not None)
+                or (prev_norm.endswith("confirmada em") and re.match(r"^campo\s*\(\)\.?$", b_norm, re.I) is not None)
+                or (
+                    prev_is_descriptive
+                    and b_norm != "desligado"
+                    and not is_header_or_fragment_b(b_norm)
+                    and re.match(r"^\d+$", b_trim) is None
+                    and not is_strict_meter_code(b_trim)
+                    and (
+                        re.match(
+                            r"^(em\s+campo\s*\(\)|campo\s*\(\)|acertada|leitura\s+a\s+(maior|menor)|consumo\s+m[ií]nimo)\.?$",
+                            b_norm,
+                            re.I,
+                        )
+                        is not None
+                        or (
+                            re.match(r"^[a-záéíóúãõç]", b_trim) is not None
+                            and re.match(
+                                r"^(leitura\s+confirmada|impedimento|possibilidade|ligacao|cons-|faturada)",
+                                b_norm,
+                                re.I,
+                            )
+                            is None
+                            and is_valid_consistencia_col_b(b_trim)
+                        )
+                    )
+                )
+            )
+            if is_known_motivo_continuation:
+                extracted_pairs[-1][1] = f"{extracted_pairs[-1][1].strip()} {b_trim}".strip()
+                if a == "":
+                    continue
+                b = ""
+
+        if b != "" and not is_valid_consistencia_col_b(b):
+            b = ""
+
+        if a == "" and b == "":
+            continue
+
+        extracted_pairs.append([a or "", b or ""])
+
+    drop_synth = 0
+    while drop_synth < len(extracted_pairs) and re.match(r"^filtro:", extracted_pairs[drop_synth][0], re.I):
+        drop_synth += 1
+    joined_pairs: list[list[str]] = [[p[0], p[1]] for p in extracted_pairs[drop_synth:]]
+
+    print(f"[CONSISTENCIA] Antes do Shift Up (amostra): {joined_pairs[:12]}")
+
+    aligned_pairs: list[tuple[str, str]] = []
+    for i in range(len(joined_pairs)):
+        cur_a, cur_b = joined_pairs[i]
+        displaced_reading_num = ""
+        needs_motivo = is_strict_meter_code(cur_a) and (cur_b == "" or re.match(r"^\d{4,6}$", cur_b) is not None)
+        if needs_motivo:
+            best_k = -1
+            num_motivo_k = -1
+            desligado_k = -1
+            for k in range(i + 1, min(len(joined_pairs), i + 9)):
+                cand_a, cand_b = joined_pairs[k]
+                if is_strict_meter_code(cand_a) or is_cons_medio_text(_norm(cand_a), cand_a):
+                    break
+                if not is_descriptive_motivo(cand_b):
+                    continue
+                cand_b_norm = _norm(cand_b)
+                if cand_a == "" or cand_a == "0":
+                    if cand_b_norm == "desligado":
+                        if desligado_k < 0:
+                            desligado_k = k
+                    else:
+                        best_k = k
+                        break
+                elif re.match(r"^\d{1,4}$", cand_a) and cand_b_norm != "desligado":
+                    if num_motivo_k < 0:
+                        num_motivo_k = k
+            chosen_k = best_k if best_k >= 0 else (num_motivo_k if num_motivo_k >= 0 else desligado_k)
+            if chosen_k >= 0:
+                if re.match(r"^\d{4,6}$", cur_b):
+                    displaced_reading_num = cur_b
+                cur_b = joined_pairs[chosen_k][1]
+                joined_pairs[chosen_k][1] = ""
+            elif re.match(r"^\d{4,6}$", cur_b):
+                displaced_reading_num = cur_b
+                cur_b = ""
+        if is_cons_medio_text(_norm(cur_a), cur_a) and re.match(r"^\d{4,6}$", cur_b):
+            aligned_pairs.append(("", cur_b))
+            aligned_pairs.append((cur_a, ""))
+            continue
+        if cur_a != "" or cur_b != "":
+            aligned_pairs.append((cur_a, cur_b))
+        if displaced_reading_num != "":
+            aligned_pairs.append(("", displaced_reading_num))
+
+    print(f"[CONSISTENCIA] Depois do Shift Up (amostra): {aligned_pairs[:12]}")
+
+    seen: set[tuple[str, str]] = set()
+    rows: list[tuple[str, str]] = []
+    for pair in aligned_pairs:
+        if pair not in seen:
+            seen.add(pair)
+            rows.append(pair)
+
+    found_valid_meter = any(is_strict_meter_code(a) for a, _ in rows)
+    if (not found_medidor_or_cons_header and not found_valid_meter) or len(rows) == 0:
+        msg = (
+            'Não foi possível encontrar a coluna "Medidor" na planilha de Consistência. Verifique se o arquivo enviado corresponde ao relatório correto.'
+            if not found_medidor_or_cons_header
+            else "A tabela do PDF não pôde ser lida corretamente."
+        )
+        if from_pdf:
+            raise PdfConversionError(msg)
+        raise CemigValidationError(msg)
+
+    print(f"[CONSISTENCIA] Depois da limpeza (amostra): {rows[:12]}")
+    print(f"[CONSISTENCIA] DataFrame final (D/E) antes de colar na aba Filtros (total={len(rows)}): {rows[:20]}")
+    print(f"[CONSISTENCIA] Linhas após remoção de lixo e duplicatas: {len(rows)}.")
+    print(f"[CONSISTENCIA] Linhas válidas extraídas: {len(rows)}. Colunas: [Medidor, Motivo].")
+    print("[CONSISTENCIA] Dados alinhados com sucesso. Colando nas colunas D e E da aba Filtros.")
+    print(
+        f"[DIAG] Planilha auxiliar Consistencia: {len(rows)} linhas carregadas (cabeçalho={'sim' if hdr_row >= 0 else 'não'})"
+    )
+    return col_b_header, rows
+
+
+_FOTOS_NON_METER_KEYWORDS = {
+    "cemig",
+    "contrato",
+    "relatorio",
+    "instalacao",
+    "medidor",
+    "endereco",
+    "coordenadas",
+    "motivo",
+    "data",
+    "hora",
+    "status",
+    "fotos",
+    "foto",
+    "observacao",
+    "leitura",
+    "executada",
+    "unidade",
+    "pagina",
+    "pag",
+    "filtro",
+    "reg",
+    "oc",
+    "ok",
+    "nok",
+    "pend",
+    "pendente",
+}
+
+
+def _is_medidor_header_cell(norm_cell: str, raw_cell: str) -> bool:
+    if not norm_cell or re.search(r"\d", raw_cell):
+        return False
+    return (
+        norm_cell == "medidor"
+        or norm_cell.startswith("medidor")
+        or re.search(r"\binstalac[ao]+\s+medidor\b", norm_cell) is not None
+    )
+
+
+def _is_valid_fotos_meter_token(val: str) -> bool:
+    t = _clean_aux_string(val)
+    if not t or re.search(r"\s", t) or _looks_like_consistencia_address(t):
+        return False
+    norm_t = _norm(t)
+    if not norm_t or norm_t in _FOTOS_NON_METER_KEYWORDS:
+        return False
+    if (
+        re.match(r"^(cx|ap|cs)\b", t, re.I)
+        or re.match(r"^(cx|ap|cs)\d+$", t, re.I)
+        or re.match(r"^(ok|nok|pend)-", t, re.I)
+    ):
+        return False
+    if re.search(r"\bpag\.?\b|\bpagina\b", norm_t):
+        return False
+    if re.match(r"^[A-Za-z]{2,4}\d{5,12}$", t):
+        return t[:3].upper() not in _NON_METER_3LETTER_PREFIXES
+    if re.match(r"^[A-Za-z]{2,}[A-Za-z0-9]*[_-][A-Za-z0-9_-]*\d+$", t) and len(t) >= 5:
+        return t[:3].upper() not in _NON_METER_3LETTER_PREFIXES
+    return False
+
+
+def _extract_fotos_meter_from_cell(raw: str) -> Optional[str]:
+    c = _clean_aux_string(raw)
+    if not c or _looks_like_consistencia_address(c):
+        return None
+    norm_c = _norm(c)
+    if re.match(r"^(cx|ap|cs)\b", c, re.I) or re.search(r"\bpag\.?\b|\bpagina\b", norm_c):
+        return None
+    if _is_valid_fotos_meter_token(c):
+        return c
+    glued = _split_consistencia_glued_cell(c)
+    if glued and _is_valid_fotos_meter_token(glued[0]):
+        return glued[0]
+    norm_m = _normalize_consistencia_medidor_cell(c)
+    if _is_valid_fotos_meter_token(norm_m):
+        return norm_m
+    if re.search(r"\s", c):
+        for tok in c.split():
+            if _is_valid_fotos_meter_token(tok):
+                return tok
+    return None
+
+
+def _clean_fotos_grid(
+    raw_grid: list[list[str]], from_pdf: bool
+) -> tuple[Optional[str], list[tuple[str, str]]]:
+    working_grid = [[_clean_aux_string(c) for c in r] for r in raw_grid]
+    raw_max_cols = max((len(r) for r in working_grid), default=0)
+
+    print(f"[FOTOS] Linhas lidas: {len(raw_grid)}.")
+    before_sample = [[c for c in r if c != ""] for r in working_grid if any(c != "" for c in r)][:8]
+    print(f"[FOTOS] Antes da limpeza (amostra): {before_sample}")
+
+    has_signal_1col = any(
+        re.search(r"\bmedidor\b|[A-Za-z]{3}\s*\d{6,12}", " ".join(r), re.I) for r in working_grid
+    )
+    if from_pdf and (len(raw_grid) == 0 or (raw_max_cols < 2 and not has_signal_1col)):
+        raise PdfConversionError("A tabela do PDF não pôde ser lida corretamente.")
+
+    if from_pdf and all(sum(1 for c in r if c != "") <= 1 for r in working_grid):
+        rebuilt: list[list[str]] = []
+        for r in working_grid:
+            only = next((c for c in r if c != ""), "")
+            if not only:
+                rebuilt.append(["", ""])
+                continue
+            if re.match(r"^(?:instalac[ao]+\s+)?medidor\b", _norm(only), re.I):
+                rebuilt.append(["Medidor", ""])
+                continue
+            m = _extract_fotos_meter_from_cell(only)
+            if m:
+                rebuilt.append([m, ""])
+            else:
+                rebuilt.append(["", only])
+        working_grid = rebuilt
+
+    max_cols = max((len(r) for r in working_grid), default=0)
+    hdr_row = -1
+    key_col = 1 if raw_max_cols >= 3 else 0
+
+    candidates: list[tuple[int, int, int]] = []
+    for r_idx, row in enumerate(working_grid[:45]):
+        for c_idx, cell in enumerate(row):
+            nc = _norm(cell)
+            if not _is_medidor_header_cell(nc, cell):
+                continue
+            meter_hits = 0
+            neighbor_hits = 0
+            for rr in range(r_idx + 1, min(len(working_grid), r_idx + 60)):
+                cand_val = working_grid[rr][c_idx] if c_idx < len(working_grid[rr]) else ""
+                if _extract_fotos_meter_from_cell(cand_val) is not None:
+                    meter_hits += 1
+                elif (
+                    (c_idx > 0 and _extract_fotos_meter_from_cell(working_grid[rr][c_idx - 1]) is not None)
+                    or (
+                        c_idx + 1 < len(working_grid[rr])
+                        and _extract_fotos_meter_from_cell(working_grid[rr][c_idx + 1]) is not None
+                    )
+                ):
+                    neighbor_hits += 1
+            score = (
+                (1000 if meter_hits > 0 else (500 if neighbor_hits > 0 else 0))
+                + (50 if nc == "medidor" else 10)
+                + min(meter_hits, 20) * 10
+                + min(neighbor_hits, 20) * 4
+                - r_idx * 2
+            )
+            candidates.append((score, r_idx, c_idx))
+
+    if candidates:
+        candidates.sort(key=lambda x: x[0], reverse=True)
+        _, hdr_row, key_col = candidates[0]
+
+    found_medidor_header = hdr_row >= 0
+
+    if hdr_row < 0 and max_cols >= 1:
+        best_c = key_col
+        best_hits = 0
+        for c_idx in range(max_cols):
+            hits = 0
+            for r_idx in range(min(len(working_grid), 80)):
+                cand_val = working_grid[r_idx][c_idx] if c_idx < len(working_grid[r_idx]) else ""
+                if _extract_fotos_meter_from_cell(cand_val) is not None:
+                    hits += 1
+            if hits > best_hits:
+                best_hits = hits
+                best_c = c_idx
+        if best_hits > 0:
+            key_col = best_c
+
+    excluded_neighbor_cols: set[int] = set()
+    if hdr_row >= 0 and max_cols >= 3:
+        h_start = max(0, hdr_row - 2)
+        h_end = min(len(working_grid) - 1, hdr_row + 2)
+        for c_idx in range(max_cols):
+            if c_idx == key_col:
+                continue
+            for r_idx in range(h_start, h_end + 1):
+                raw_h = working_grid[r_idx][c_idx] if c_idx < len(working_grid[r_idx]) else ""
+                nh = _norm(raw_h)
+                if nh and re.search(r"\b(endereco|coordenadas|motivo|observac|situac|data|hora|leitura)\b", nh):
+                    excluded_neighbor_cols.add(c_idx)
+                    break
+
+    col_b_header = "Status"
+    if raw_max_cols <= 2 and hdr_row >= 0:
+        val_col = 1 if key_col == 0 else 0
+        raw_b = _clean_aux_string(working_grid[hdr_row][val_col] if val_col < len(working_grid[hdr_row]) else "")
+        norm_b = _norm(raw_b)
+        if (
+            raw_b
+            and not re.search(r"\d", raw_b)
+            and not re.search(r"\b(cemig|contrato|pag\.?|pagina|relatorio|unidade de leitura)\b", norm_b)
+        ):
+            col_b_header = raw_b
+
+    slice_start = hdr_row + 1 if hdr_row >= 0 else 0
+    rows: list[tuple[str, str]] = []
+
+    for r_idx in range(slice_start, len(working_grid)):
+        row = working_grid[r_idx]
+        if not any(c != "" for c in row):
+            continue
+        if any(_is_medidor_header_cell(_norm(c), c) for c in row):
+            continue
+
+        key_raw = _clean_aux_string(row[key_col] if key_col < len(row) else "")
+        meter = _extract_fotos_meter_from_cell(key_raw)
+
+        if not meter:
+            joined_row = " ".join(_norm(c) for c in row)
+            is_banner_noise = (
+                "cemig distribuicao" in joined_row
+                or "unidade de leitura" in joined_row
+                or "relatorio" in joined_row
+                or re.search(r"\bpag\.?\s*\d+|\bpagina\s+\d+|\bcontrato\b|^filtro:|^leiturista:", joined_row, re.I) is not None
+                or re.search(r"\bcemig\b", joined_row, re.I) is not None
+            )
+            if is_banner_noise:
+                continue
+
+            for offset in range(1, max_cols):
+                for sc in (key_col - offset, key_col + offset):
+                    if sc < 0 or sc >= max_cols or sc in excluded_neighbor_cols:
+                        continue
+                    m_found = _extract_fotos_meter_from_cell(row[sc] if sc < len(row) else "")
+                    if m_found:
+                        meter = m_found
+                        break
+                if meter:
+                    break
+
+        if not meter:
+            continue
+        rows.append((meter, "OK"))
+
+    if not rows:
+        if from_pdf:
+            raise PdfConversionError("A tabela do PDF não pôde ser lida corretamente.")
+        if not found_medidor_header and any(any(c != "" for c in r) for r in working_grid):
+            raise CemigValidationError(
+                'Não foi possível encontrar a coluna "Medidor" na planilha de Fotos. Verifique se o arquivo enviado corresponde ao relatório correto.'
+            )
+
+    print(f"[FOTOS] Depois da limpeza (amostra): {rows[:12]}")
+    print(f"[FOTOS] DataFrame final (J/K) antes de colar na aba Filtros (total={len(rows)}): {rows[:20]}")
+    print(f"[FOTOS] Linhas válidas extraídas (mantendo registros repetidos): {len(rows)}. Colunas: [Medidor, Status].")
+    print(
+        f"[DIAG] Planilha auxiliar Fotos: {len(rows)} linhas carregadas (cabeçalho={'sim' if hdr_row >= 0 else 'não'})"
+    )
+    return col_b_header, rows
+
+
 def _read_aux_pair_columns(aux_bytes: bytes, aux_filename: str, aux_name: str) -> tuple[Optional[str], list[tuple[str, str]]]:
-    _, grid, _ = read_sheet_as_text_grid(aux_bytes, aux_filename, preferred_sheet=None)
-    non_empty = [r for r in grid if (len(r) > 0 and r[0].strip() != "") or (len(r) > 1 and r[1].strip() != "")]
-    if not non_empty:
-        return None, []
-    first_a = non_empty[0][0].strip() if len(non_empty[0]) > 0 else ""
-    first_b = non_empty[0][1].strip() if len(non_empty[0]) > 1 else ""
-    has_header = _is_aux_header_row(first_a, first_b)
-    start_idx = 1 if has_header else 0
-    col_b_header = (first_b or "Valor") if has_header else "Valor"
-    pairs: list[tuple[str, str]] = []
-    for row in non_empty[start_idx:]:
-        a = row[0].strip() if len(row) > 0 else ""
-        b = row[1].strip() if len(row) > 1 else ""
-        if a or b:
-            pairs.append((a, b))
-    print(f"[DIAG] Planilha auxiliar {aux_name}: {len(pairs)} linhas carregadas")
-    return col_b_header, pairs
+    from_pdf = _is_pdf_bytes(aux_bytes, aux_filename)
+    kind_norm = _norm(aux_name)
+    kind = "consistencia" if "consist" in kind_norm else ("nosb" if "nosb" in kind_norm else "fotos")
+    try:
+        if from_pdf:
+            raw_grid = _extract_aux_pdf_raw_grid(aux_bytes, kind, aux_filename)
+        else:
+            _, raw_grid, _ = read_sheet_as_text_grid(aux_bytes, aux_filename, preferred_sheet=None)
+
+        if kind == "consistencia":
+            return _clean_consistencia_grid(raw_grid, from_pdf)
+        if kind == "fotos":
+            return _clean_fotos_grid(raw_grid, from_pdf)
+        return _clean_nosb_grid(raw_grid, from_pdf)
+    except (PdfConversionError, CemigValidationError):
+        raise
+    except Exception as exc:
+        if from_pdf:
+            raise PdfConversionError(
+                f"Tabela não encontrada no PDF. Verifique o arquivo. Detalhe: {exc}"
+            ) from exc
+        raise
 
 
 def _build_filtros_grid_with_aux(
@@ -875,6 +2693,9 @@ def _build_filtros_grid_with_aux(
     consistencia_bytes: Optional[bytes] = None,
     nosb_bytes: Optional[bytes] = None,
     fotos_bytes: Optional[bytes] = None,
+    consistencia_filename: Optional[str] = None,
+    nosb_filename: Optional[str] = None,
+    fotos_filename: Optional[str] = None,
 ) -> list[list[str]]:
     if base_grid is not None:
         p3_grid = [list(r) for r in base_grid]
@@ -900,21 +2721,34 @@ def _build_filtros_grid_with_aux(
         for r in range(1, len(p3_grid)):
             p3_grid[r][key_col] = ""
             p3_grid[r][val_col] = ""
+        valid_rows = [(a, b) for a, b in rows if _clean_aux_string(a) != "" or _clean_aux_string(b) != ""]
         width = max(len(p3_grid[0]), 11)
-        while len(p3_grid) < 1 + len(rows):
+        while len(p3_grid) < 1 + len(valid_rows):
             p3_grid.append([""] * width)
-        for i, (k, v) in enumerate(rows):
+        for i, (k, v) in enumerate(valid_rows):
             p3_grid[1 + i][key_col] = k
             p3_grid[1 + i][val_col] = v
 
+    pasted_cons = False
+    pasted_nosb = False
     if consistencia_bytes:
-        hdr, rows = _read_aux_pair_columns(consistencia_bytes, "Consistencia.xlsx", "Consistencia")
-        write_aux(hdr, rows, 3, 4, "Consistencia")
+        c_name = consistencia_filename or ("Consistencia.pdf" if _is_pdf_bytes(consistencia_bytes) else "Consistencia.xlsx")
+        hdr, rows = _read_aux_pair_columns(consistencia_bytes, c_name, "Consistencia")
+        if rows:
+            write_aux(hdr, rows, 3, 4, "Medidor")
+            pasted_cons = True
+            print("[CONSISTENCIA] Dados colados com sucesso na aba Filtros (D e E).")
     if nosb_bytes:
-        hdr, rows = _read_aux_pair_columns(nosb_bytes, "Nosb.xlsx", "Nosb")
-        write_aux(hdr, rows, 6, 7, "Nosb")
+        n_name = nosb_filename or ("Nosb.pdf" if _is_pdf_bytes(nosb_bytes) else "Nosb.xlsx")
+        hdr, rows = _read_aux_pair_columns(nosb_bytes, n_name, "Nosb")
+        if rows:
+            write_aux(hdr, rows, 6, 7, "Nosb")
+            pasted_nosb = True
+    if pasted_cons or pasted_nosb:
+        print("[FILTROS] Dados de Consistencia colados em D/E. Dados de Nosb colados em G/H.")
     if fotos_bytes:
-        hdr, rows = _read_aux_pair_columns(fotos_bytes, "Fotos.xlsx", "Fotos")
+        f_name = fotos_filename or ("Fotos.pdf" if _is_pdf_bytes(fotos_bytes) else "Fotos.xlsx")
+        hdr, rows = _read_aux_pair_columns(fotos_bytes, f_name, "Fotos")
         write_aux(hdr, rows, 9, 10, "Fotos")
 
     return p3_grid
@@ -1485,6 +3319,9 @@ def process_leitura_3line_grid(
     consistencia_bytes: Optional[bytes] = None,
     nosb_bytes: Optional[bytes] = None,
     fotos_bytes: Optional[bytes] = None,
+    consistencia_filename: Optional[str] = None,
+    nosb_filename: Optional[str] = None,
+    fotos_filename: Optional[str] = None,
 ) -> tuple[bytes, ProcessingReport]:
     raw_rows = len(raw_grid)
     raw_cols = max((len(r) for r in raw_grid), default=0)
@@ -1676,6 +3513,9 @@ def process_leitura_3line_grid(
         consistencia_bytes=consistencia_bytes,
         nosb_bytes=nosb_bytes,
         fotos_bytes=fotos_bytes,
+        consistencia_filename=consistencia_filename,
+        nosb_filename=nosb_filename,
+        fotos_filename=fotos_filename,
     )
 
     p3_ab: dict[str, str] = {}
@@ -1787,11 +3627,18 @@ def process_matriz_bytes(
     consistencia_bytes: Optional[bytes] = None,
     nosb_bytes: Optional[bytes] = None,
     fotos_bytes: Optional[bytes] = None,
+    consistencia_filename: Optional[str] = None,
+    nosb_filename: Optional[str] = None,
+    fotos_filename: Optional[str] = None,
 ) -> tuple[bytes, ProcessingReport]:
     warnings: list[str] = []
     allowed = allowed_leituristas or DEFAULT_ALLOWED_LEITURISTAS
 
-    _, raw_grid, embedded_p3 = read_sheet_as_text_grid(matriz_bytes, matriz_filename)
+    if _is_pdf_bytes(matriz_bytes, matriz_filename):
+        raw_grid = _extract_matriz_pdf_to_010_grid(matriz_bytes, matriz_filename)
+        embedded_p3 = None
+    else:
+        _, raw_grid, embedded_p3 = read_sheet_as_text_grid(matriz_bytes, matriz_filename)
     validate_cemig_layout(raw_grid)
 
     p3_grid = embedded_p3
@@ -1806,6 +3653,9 @@ def process_matriz_bytes(
             consistencia_bytes=consistencia_bytes,
             nosb_bytes=nosb_bytes,
             fotos_bytes=fotos_bytes,
+            consistencia_filename=consistencia_filename,
+            nosb_filename=nosb_filename,
+            fotos_filename=fotos_filename,
         )
 
     raw_rows = len(raw_grid)
@@ -1828,6 +3678,9 @@ def process_matriz_bytes(
         consistencia_bytes=consistencia_bytes,
         nosb_bytes=nosb_bytes,
         fotos_bytes=fotos_bytes,
+        consistencia_filename=consistencia_filename,
+        nosb_filename=nosb_filename,
+        fotos_filename=fotos_filename,
     )
 
     out_bytes, kpi_counts = parte_tres_relatorio_final(

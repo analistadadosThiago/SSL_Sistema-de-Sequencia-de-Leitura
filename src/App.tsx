@@ -11,9 +11,13 @@ import {
   RotateCcw,
   Search,
   Upload,
+  Volume2,
   X,
 } from 'lucide-react';
 import type { ProcessApiResponse } from './types';
+
+const SUCCESS_ALERT_TEXT =
+  'Tratativas Realizadas com Sucesso: Pode importar o documento';
 
 const DEFAULT_LEITURISTAS = [
   'Leiturista: 4MW',
@@ -37,6 +41,7 @@ const PAGE_SIZE = 30;
 const FETCH_TIMEOUT_MS = 300_000;
 
 type WorkspaceTab = 'preview' | 'controleHorario';
+type ImportMode = 'excel' | 'pdf';
 
 function formatFileSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -178,18 +183,85 @@ function getVisiblePageNumbers(current: number, total: number): Array<number | '
   return pages;
 }
 
+function getAudioContextCtor(): typeof AudioContext | null {
+  if (typeof window === 'undefined') return null;
+  const w = window as unknown as {
+    AudioContext?: typeof AudioContext;
+    webkitAudioContext?: typeof AudioContext;
+  };
+  return w.AudioContext || w.webkitAudioContext || null;
+}
+
+function warmUpAudioContext(
+  ctxRef: React.MutableRefObject<AudioContext | null>,
+): void {
+  try {
+    const Ctor = getAudioContextCtor();
+    if (!Ctor) return;
+    if (!ctxRef.current || ctxRef.current.state === 'closed') {
+      ctxRef.current = new Ctor();
+    }
+    if (ctxRef.current.state === 'suspended') {
+      void ctxRef.current.resume().catch(() => {});
+    }
+  } catch {
+    // Fallback exibirá ícone de som ao concluir se o navegador bloquear áudio
+  }
+}
+
+async function playSuccessChime(
+  ctxRef: React.MutableRefObject<AudioContext | null>,
+): Promise<boolean> {
+  try {
+    const Ctor = getAudioContextCtor();
+    if (!Ctor) return false;
+    let ctx = ctxRef.current;
+    if (!ctx || ctx.state === 'closed') {
+      ctx = new Ctor();
+      ctxRef.current = ctx;
+    }
+    if (ctx.state === 'suspended') {
+      await ctx.resume();
+    }
+    if (ctx.state !== 'running') {
+      return false;
+    }
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine';
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.frequency.setValueAtTime(880, now);
+    osc.frequency.setValueAtTime(1174.66, now + 0.11);
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.linearRampToValueAtTime(0.28, now + 0.02);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.5);
+    osc.start(now);
+    osc.stop(now + 0.52);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export default function App() {
   const [matrizFile, setMatrizFile] = useState<File | null>(null);
   const [matrizDragActive, setMatrizDragActive] = useState(false);
+  const [matrizImportMode, setMatrizImportMode] = useState<ImportMode>('excel');
 
   const [consistenciaFile, setConsistenciaFile] = useState<File | null>(null);
   const [consistenciaDragActive, setConsistenciaDragActive] = useState(false);
+  const [consistenciaImportMode, setConsistenciaImportMode] =
+    useState<ImportMode>('excel');
 
   const [nosbFile, setNosbFile] = useState<File | null>(null);
   const [nosbDragActive, setNosbDragActive] = useState(false);
+  const [nosbImportMode, setNosbImportMode] = useState<ImportMode>('excel');
 
   const [fotosFile, setFotosFile] = useState<File | null>(null);
   const [fotosDragActive, setFotosDragActive] = useState(false);
+  const [fotosImportMode, setFotosImportMode] = useState<ImportMode>('excel');
 
   const [modeloRGeralFile, setModeloRGeralFile] = useState<File | null>(null);
   const [modeloRGeralDragActive, setModeloRGeralDragActive] = useState(false);
@@ -203,6 +275,8 @@ export default function App() {
   const [progressPct, setProgressPct] = useState(0);
   const [progressLabel, setProgressLabel] = useState('');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [successMsg, setSuccessMsg] = useState<string | null>(null);
+  const [audioBlocked, setAudioBlocked] = useState(false);
   const [screenErrorLog, setScreenErrorLog] = useState<string[]>([]);
   const [result, setResult] = useState<ProcessApiResponse | null>(null);
 
@@ -219,6 +293,7 @@ export default function App() {
   const modeloRGeralInputRef = useRef<HTMLInputElement>(null);
   const pipelineSectionRef = useRef<HTMLElement>(null);
   const workspaceSectionRef = useRef<HTMLElement>(null);
+  const audioCtxRef = useRef<AudioContext | null>(null);
 
   const appendScreenError = useCallback((message: string) => {
     const timestamp = new Date().toLocaleTimeString('pt-BR');
@@ -282,18 +357,35 @@ export default function App() {
       );
   }, [leituristaText]);
 
-  const handleMatrizSelect = useCallback((file: File | undefined) => {
-    if (!file) return;
-    const lower = file.name.toLowerCase();
-    if (!lower.endsWith('.xlsx') && !lower.endsWith('.xls')) {
-      appendScreenError(
-        'Formato inválido para a planilha Matriz. Envie um arquivo .xlsx ou .xls.',
-      );
-      return;
-    }
-    setErrorMsg(null);
-    setMatrizFile(file);
-  }, [appendScreenError]);
+  const handleMatrizSelect = useCallback(
+    (file: File | undefined, modeOverride?: ImportMode) => {
+      if (!file) return;
+      const mode = modeOverride ?? matrizImportMode;
+      const lower = file.name.toLowerCase();
+      if (mode === 'pdf') {
+        if (!lower.endsWith('.pdf')) {
+          appendScreenError(
+            'Formato inválido para a planilha Matriz no modo PDF. Envie um arquivo .pdf.',
+          );
+          return;
+        }
+      } else {
+        if (
+          !lower.endsWith('.xlsx') &&
+          !lower.endsWith('.xlsm') &&
+          !lower.endsWith('.xls')
+        ) {
+          appendScreenError(
+            'Formato inválido para a planilha Matriz. Envie um arquivo .xlsx, .xlsm ou .xls.',
+          );
+          return;
+        }
+      }
+      setErrorMsg(null);
+      setMatrizFile(file);
+    },
+    [appendScreenError, matrizImportMode],
+  );
 
   const handleAuxFileSelect = useCallback(
     (
@@ -301,19 +393,33 @@ export default function App() {
       label: string,
       setter: React.Dispatch<React.SetStateAction<File | null>>,
       allowXlsm = false,
+      mode: ImportMode = 'excel',
     ) => {
       if (!file) return;
       const lower = file.name.toLowerCase();
-      const valid = allowXlsm
-        ? lower.endsWith('.xlsx') || lower.endsWith('.xlsm') || lower.endsWith('.xls')
-        : lower.endsWith('.xlsx') || lower.endsWith('.xls');
-      if (!valid) {
-        appendScreenError(
-          allowXlsm
-            ? `Formato inválido para a planilha "${label}". Envie um arquivo .xlsx ou .xlsm.`
-            : `Formato inválido para a planilha "${label}". Envie um arquivo .xlsx ou .xls.`,
-        );
-        return;
+      if (mode === 'pdf') {
+        if (!lower.endsWith('.pdf')) {
+          appendScreenError(
+            `Formato inválido para "${label}" no modo PDF. Envie um arquivo .pdf.`,
+          );
+          return;
+        }
+      } else {
+        const valid = allowXlsm
+          ? lower.endsWith('.xlsx') ||
+            lower.endsWith('.xlsm') ||
+            lower.endsWith('.xls')
+          : lower.endsWith('.xlsx') ||
+            lower.endsWith('.xlsm') ||
+            lower.endsWith('.xls');
+        if (!valid) {
+          appendScreenError(
+            allowXlsm
+              ? `Formato inválido para a planilha "${label}". Envie um arquivo .xlsx ou .xlsm.`
+              : `Formato inválido para a planilha "${label}". Envie um arquivo .xlsx, .xlsm ou .xls.`,
+          );
+          return;
+        }
       }
       setErrorMsg(null);
       setter(file);
@@ -324,11 +430,16 @@ export default function App() {
   const runProcessing = useCallback(async () => {
     if (!matrizFile) {
       appendScreenError(
-        'Selecione a planilha Matriz (.xlsx ou .xls) antes de iniciar o processamento.',
+        matrizImportMode === 'pdf'
+          ? 'Selecione o arquivo PDF da planilha Matriz antes de iniciar o processamento.'
+          : 'Selecione a planilha Matriz (.xlsx, .xlsm ou .xls) antes de iniciar o processamento.',
       );
       return;
     }
+    warmUpAudioContext(audioCtxRef);
     setErrorMsg(null);
+    setSuccessMsg(null);
+    setAudioBlocked(false);
     setIsProcessing(true);
     setProgressPct(10);
     setProgressLabel('Processando... aguarde');
@@ -379,11 +490,16 @@ export default function App() {
       setSearchQuery('');
       setCurrentPage(1);
       setControleHorarioPage(1);
+      setSuccessMsg(SUCCESS_ALERT_TEXT);
+      const played = await playSuccessChime(audioCtxRef);
+      setAudioBlocked(!played);
     } catch (err) {
       if (timer1 !== undefined) window.clearTimeout(timer1);
       if (timer2 !== undefined) window.clearTimeout(timer2);
       setProgressPct(0);
       setProgressLabel('');
+      setSuccessMsg(null);
+      setAudioBlocked(false);
       const msg =
         err instanceof Error
           ? err.name === 'AbortError'
@@ -400,12 +516,16 @@ export default function App() {
     nosbFile,
     fotosFile,
     modeloRGeralFile,
+    matrizImportMode,
     parsedAllowedLeituristas,
     appendScreenError,
   ]);
 
   const runSampleProcessing = useCallback(async () => {
+    warmUpAudioContext(audioCtxRef);
     setErrorMsg(null);
+    setSuccessMsg(null);
+    setAudioBlocked(false);
     setIsProcessing(true);
     setProgressPct(15);
     setProgressLabel('Processando... aguarde');
@@ -429,9 +549,14 @@ export default function App() {
       setSearchQuery('');
       setCurrentPage(1);
       setControleHorarioPage(1);
+      setSuccessMsg(SUCCESS_ALERT_TEXT);
+      const played = await playSuccessChime(audioCtxRef);
+      setAudioBlocked(!played);
     } catch (err) {
       setProgressPct(0);
       setProgressLabel('');
+      setSuccessMsg(null);
+      setAudioBlocked(false);
       const msg =
         err instanceof Error
           ? err.message
@@ -450,6 +575,8 @@ export default function App() {
     setModeloRGeralFile(null);
     setResult(null);
     setErrorMsg(null);
+    setSuccessMsg(null);
+    setAudioBlocked(false);
     setScreenErrorLog([]);
     setProgressPct(0);
     setProgressLabel('');
@@ -476,11 +603,6 @@ export default function App() {
       result.relatorioGeralFileName || 'Relatorio Geral.xlsx',
     );
   }, [result]);
-
-  const navigateToTab = useCallback((tab: WorkspaceTab) => {
-    setActiveTab(tab);
-    workspaceSectionRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, []);
 
   const filteredPreviewRows = useMemo(() => {
     if (!result) return [];
@@ -583,38 +705,6 @@ export default function App() {
             Controle de Sequenciamento de Leitura
           </a>
 
-          <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-600">
-            <button
-              type="button"
-              onClick={() =>
-                pipelineSectionRef.current?.scrollIntoView({
-                  behavior: 'smooth',
-                })
-              }
-              className="hover:text-slate-900 hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              Arquivos de Entrada
-            </button>
-            <button
-              type="button"
-              onClick={() => navigateToTab('preview')}
-              className={`hover:text-slate-900 hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                activeTab === 'preview' ? 'text-teal-700 font-semibold' : ''
-              }`}
-            >
-              Pré-visualização
-            </button>
-            <button
-              type="button"
-              onClick={() => navigateToTab('controleHorario')}
-              className={`hover:text-slate-900 hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                activeTab === 'controleHorario' ? 'text-teal-700 font-semibold' : ''
-              }`}
-            >
-              Controle Horário
-            </button>
-          </nav>
-
           <div className="shrink-0">
             {result ? (
               <button
@@ -643,16 +733,16 @@ export default function App() {
       <main className="flex-1 max-w-[1380px] w-full mx-auto px-6 py-8 space-y-8">
         {/* Cabeçalho e Card Único "Arquivos de Entrada" */}
         <section ref={pipelineSectionRef} id="pipeline" className="space-y-6">
-          <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4 border-b border-slate-200 pb-6">
-            <div className="space-y-1.5 max-w-3xl">
+          <div className="border-b border-slate-200 pb-6 space-y-3">
+            <div className="space-y-2 max-w-4xl mx-auto text-center">
               <h1 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 text-balance">
                 Controle de Sequenciamento de Leitura
               </h1>
               <p className="text-sm sm:text-base text-slate-600 leading-relaxed">
-                Importe os dados a serem tratados e faça o download depois do tratamento.
+                Sistema para tratamentos dos relatórios exportados no Sistema de Leitura para tratativa de resultados operacionais.
               </p>
             </div>
-            <div className="flex items-center gap-3 text-xs text-slate-500 shrink-0">
+            <div className="flex items-center justify-center gap-3 text-xs text-slate-500">
               <span>Processamento em memória</span>
               <span aria-hidden="true">·</span>
               <a
@@ -692,6 +782,58 @@ export default function App() {
               )}
             </div>
 
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div
+                className="inline-flex rounded-lg border border-slate-200 bg-slate-100 p-0.5"
+                role="tablist"
+                aria-label="Formato de entrada da planilha Matriz"
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={matrizImportMode === 'excel'}
+                  onClick={() => {
+                    setMatrizImportMode('excel');
+                    if (matrizFile && matrizFile.name.toLowerCase().endsWith('.pdf')) {
+                      setMatrizFile(null);
+                    }
+                    if (matrizInputRef.current) matrizInputRef.current.value = '';
+                  }}
+                  className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-colors cursor-pointer ${
+                    matrizImportMode === 'excel'
+                      ? 'bg-white text-teal-800 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Importar em Excel
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={matrizImportMode === 'pdf'}
+                  onClick={() => {
+                    setMatrizImportMode('pdf');
+                    if (matrizFile && !matrizFile.name.toLowerCase().endsWith('.pdf')) {
+                      setMatrizFile(null);
+                    }
+                    if (matrizInputRef.current) matrizInputRef.current.value = '';
+                  }}
+                  className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-colors cursor-pointer ${
+                    matrizImportMode === 'pdf'
+                      ? 'bg-white text-teal-800 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Importar em PDF
+                </button>
+              </div>
+              <span className="text-[11px] text-slate-500">
+                {matrizImportMode === 'pdf'
+                  ? 'PDF "Seqüência de Leitura Executada" (.pdf)'
+                  : 'Planilha Excel (.xlsx, .xlsm ou .xls)'}
+              </span>
+            </div>
+
             <div
               onDragOver={(e) => {
                 e.preventDefault();
@@ -701,7 +843,7 @@ export default function App() {
               onDrop={(e) => {
                 e.preventDefault();
                 setMatrizDragActive(false);
-                handleMatrizSelect(e.dataTransfer.files?.[0]);
+                handleMatrizSelect(e.dataTransfer.files?.[0], matrizImportMode);
               }}
               onClick={() => matrizInputRef.current?.click()}
               role="button"
@@ -723,9 +865,13 @@ export default function App() {
               <input
                 ref={matrizInputRef}
                 type="file"
-                accept=".xlsx,.xls"
+                accept={
+                  matrizImportMode === 'pdf'
+                    ? '.pdf,application/pdf'
+                    : '.xlsx,.xlsm,.xls'
+                }
                 className="hidden"
-                onChange={(e) => handleMatrizSelect(e.target.files?.[0])}
+                onChange={(e) => handleMatrizSelect(e.target.files?.[0], matrizImportMode)}
               />
               {matrizFile ? (
                 <div className="flex flex-col items-center gap-1.5">
@@ -741,10 +887,14 @@ export default function App() {
                 <div className="flex flex-col items-center gap-2">
                   <Upload className="w-6 h-6 text-slate-400" />
                   <p className="text-sm font-medium text-slate-700">
-                    Arraste a planilha Matriz aqui ou clique para selecionar
+                    {matrizImportMode === 'pdf'
+                      ? 'Arraste o PDF Matriz aqui ou clique para selecionar'
+                      : 'Arraste a planilha Matriz aqui ou clique para selecionar'}
                   </p>
                   <p className="text-xs text-slate-500">
-                    Suporta arquivos .xlsx e .xls até 50 MB
+                    {matrizImportMode === 'pdf'
+                      ? 'Suporta arquivos .pdf (com tabela de texto) até 50 MB'
+                      : 'Suporta arquivos .xlsx, .xlsm e .xls até 50 MB'}
                   </p>
                 </div>
               )}
@@ -763,8 +913,17 @@ export default function App() {
                     setDragActive: setConsistenciaDragActive,
                     inputRef: consistenciaInputRef,
                     allowXlsm: false,
-                    acceptAttr: '.xlsx,.xls',
-                    emptyPrompt: 'Arraste ou clique (.xlsx / .xls)',
+                    supportsPdf: true,
+                    importMode: consistenciaImportMode,
+                    setImportMode: setConsistenciaImportMode,
+                    acceptAttr:
+                      consistenciaImportMode === 'pdf'
+                        ? '.pdf,application/pdf'
+                        : '.xlsx,.xlsm,.xls',
+                    emptyPrompt:
+                      consistenciaImportMode === 'pdf'
+                        ? 'Arraste ou clique (.pdf)'
+                        : 'Arraste ou clique (.xlsx / .xlsm)',
                   },
                   {
                     title: 'Nosb',
@@ -775,8 +934,17 @@ export default function App() {
                     setDragActive: setNosbDragActive,
                     inputRef: nosbInputRef,
                     allowXlsm: false,
-                    acceptAttr: '.xlsx,.xls',
-                    emptyPrompt: 'Arraste ou clique (.xlsx / .xls)',
+                    supportsPdf: true,
+                    importMode: nosbImportMode,
+                    setImportMode: setNosbImportMode,
+                    acceptAttr:
+                      nosbImportMode === 'pdf'
+                        ? '.pdf,application/pdf'
+                        : '.xlsx,.xlsm,.xls',
+                    emptyPrompt:
+                      nosbImportMode === 'pdf'
+                        ? 'Arraste ou clique (.pdf)'
+                        : 'Arraste ou clique (.xlsx / .xlsm)',
                   },
                   {
                     title: 'Fotos',
@@ -787,8 +955,17 @@ export default function App() {
                     setDragActive: setFotosDragActive,
                     inputRef: fotosInputRef,
                     allowXlsm: false,
-                    acceptAttr: '.xlsx,.xls',
-                    emptyPrompt: 'Arraste ou clique (.xlsx / .xls)',
+                    supportsPdf: true,
+                    importMode: fotosImportMode,
+                    setImportMode: setFotosImportMode,
+                    acceptAttr:
+                      fotosImportMode === 'pdf'
+                        ? '.pdf,application/pdf'
+                        : '.xlsx,.xlsm,.xls',
+                    emptyPrompt:
+                      fotosImportMode === 'pdf'
+                        ? 'Arraste ou clique (.pdf)'
+                        : 'Arraste ou clique (.xlsx / .xlsm)',
                   },
                   {
                     title: 'Importar planilha matriz',
@@ -799,6 +976,9 @@ export default function App() {
                     setDragActive: setModeloRGeralDragActive,
                     inputRef: modeloRGeralInputRef,
                     allowXlsm: true,
+                    supportsPdf: false,
+                    importMode: 'excel' as ImportMode,
+                    setImportMode: null,
                     acceptAttr:
                       '.xlsx,.xlsm,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel.sheet.macroEnabled.12',
                     emptyPrompt: 'Arraste ou clique (.xlsx / .xlsm)',
@@ -832,6 +1012,53 @@ export default function App() {
                     )}
                   </div>
 
+                  {aux.supportsPdf && aux.setImportMode && (
+                    <div
+                      className="grid grid-cols-2 rounded-lg border border-slate-200 bg-slate-100 p-0.5 gap-0.5"
+                      role="tablist"
+                      aria-label={`Formato de entrada de ${aux.title}`}
+                    >
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={aux.importMode === 'excel'}
+                        onClick={() => {
+                          aux.setImportMode('excel');
+                          if (aux.file && aux.file.name.toLowerCase().endsWith('.pdf')) {
+                            aux.setFile(null);
+                          }
+                          if (aux.inputRef.current) aux.inputRef.current.value = '';
+                        }}
+                        className={`px-2 py-1 text-[11px] font-semibold rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+                          aux.importMode === 'excel'
+                            ? 'bg-white text-teal-800 shadow-xs'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        Importar em Excel
+                      </button>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={aux.importMode === 'pdf'}
+                        onClick={() => {
+                          aux.setImportMode('pdf');
+                          if (aux.file && !aux.file.name.toLowerCase().endsWith('.pdf')) {
+                            aux.setFile(null);
+                          }
+                          if (aux.inputRef.current) aux.inputRef.current.value = '';
+                        }}
+                        className={`px-2 py-1 text-[11px] font-semibold rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+                          aux.importMode === 'pdf'
+                            ? 'bg-white text-teal-800 shadow-xs'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        Importar em PDF
+                      </button>
+                    </div>
+                  )}
+
                   <div
                     onDragOver={(e) => {
                       e.preventDefault();
@@ -846,6 +1073,7 @@ export default function App() {
                         aux.title,
                         aux.setFile,
                         aux.allowXlsm,
+                        aux.importMode,
                       );
                     }}
                     onClick={() => aux.inputRef.current?.click()}
@@ -876,6 +1104,7 @@ export default function App() {
                           aux.title,
                           aux.setFile,
                           aux.allowXlsm,
+                          aux.importMode,
                         )
                       }
                     />
@@ -1025,6 +1254,47 @@ export default function App() {
                     className="h-full bg-teal-700 transition-all duration-200"
                     style={{ width: `${progressPct}%` }}
                   />
+                </div>
+              </div>
+            )}
+
+            {successMsg && !errorMsg && (
+              <div
+                role="status"
+                aria-live="polite"
+                className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-950 text-sm"
+              >
+                <div className="flex items-center gap-3">
+                  <CheckCircle2 className="w-5 h-5 text-emerald-700 shrink-0" />
+                  <p className="font-semibold text-emerald-950">
+                    {successMsg}
+                  </p>
+                </div>
+                <div className="flex items-center gap-2 shrink-0 self-start sm:self-center">
+                  {audioBlocked && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void playSuccessChime(audioCtxRef).then((ok) => {
+                          if (ok) setAudioBlocked(false);
+                        });
+                      }}
+                      aria-label="Tocar som de confirmação"
+                      title="Tocar som de confirmação"
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-emerald-900 bg-white hover:bg-emerald-100 border border-emerald-300 rounded-md whitespace-nowrap cursor-pointer"
+                    >
+                      <Volume2 className="w-4 h-4 shrink-0" />
+                      <span>Tocar som</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setSuccessMsg(null)}
+                    aria-label="Fechar aviso de sucesso"
+                    className="p-1 text-emerald-700 hover:text-emerald-950 rounded cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
                 </div>
               </div>
             )}

@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
 import ExcelJS from 'exceljs';
 import JSZip from 'jszip';
+import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
 import * as XLSX from 'xlsx';
 import {
   CemigValidationError,
   CONTROLE_HORARIO_HEADERS,
   FINAL_HEADERS,
+  PdfConversionError,
   RELATORIO_GERAL_HEADERS,
   classifyTipoFromRzUlLv,
   extractULFromRzUlLv,
@@ -563,7 +565,7 @@ async function runTests() {
     'IFERROR(VLOOKUP(B2,Filtros!$D$1:$E$50000,2,0),"Faturada")',
   );
   const auxFiltros = auxOutWb.getWorksheet('Filtros')!;
-  assert.equal(auxFiltros.getCell('D1').value, 'Consistencia');
+  assert.equal(auxFiltros.getCell('D1').value, 'Medidor');
   assert.equal(auxFiltros.getCell('E1').value, 'Retorno Consistencia');
   assert.equal(auxFiltros.getCell('D2').value, 'APG176044248');
   assert.equal(auxFiltros.getCell('E2').value, 'CONS-PENDENTE');
@@ -999,6 +1001,1658 @@ async function runTests() {
   assert.equal(xlsxMultiParsed.Sheets['RGeral'][`T${carlosXlsmRowNum}`]?.f, undefined);
 
   console.log('✅ Todos os testes (Planilha Modelo .xlsm/.xlsx multi-abas + PivotTables + Gráficos + fórmulas dependentes + valores estáticos em A3) passaram!');
+
+  console.log('15. Testando importação via PDF (Matriz 010.xlsx, Consistencia/Nosb/Fotos VBA, PDF errado e PDF escaneado)...');
+
+  // Helper para desenhar PDF tabular com coordenadas precisas (e linhas verticais opcionais)
+  const buildPdfTableBuffer = async (
+    pagesRows: Array<Array<{ y: number; cells: Array<{ x: number; text: string }> }>>,
+    opts?: { drawVerticalXs?: number[]; pageWidth?: number; pageHeight?: number },
+  ): Promise<Buffer> => {
+    const pdfDoc = await PDFDocument.create();
+    const font = await pdfDoc.embedFont(StandardFonts.Helvetica);
+    const width = opts?.pageWidth ?? 842;
+    const height = opts?.pageHeight ?? 595;
+
+    for (const pRows of pagesRows) {
+      const page = pdfDoc.addPage([width, height]);
+      if (opts?.drawVerticalXs && opts.drawVerticalXs.length >= 3) {
+        for (const vx of opts.drawVerticalXs) {
+          page.drawLine({
+            start: { x: vx, y: 40 },
+            end: { x: vx, y: height - 30 },
+            thickness: 0.6,
+            color: rgb(0.6, 0.6, 0.6),
+          });
+        }
+      }
+      for (const row of pRows) {
+        for (const c of row.cells) {
+          if (!c.text) continue;
+          page.drawText(c.text, {
+            x: c.x,
+            y: row.y,
+            size: 7.5,
+            font,
+            color: rgb(0, 0, 0),
+          });
+        }
+      }
+    }
+    return Buffer.from(await pdfDoc.save());
+  };
+
+  // Coordenadas X das 13 colunas (A..M) do layout 010.xlsx no PDF
+  const MX = [24, 92, 165, 205, 232, 260, 315, 455, 495, 540, 600, 665, 735];
+
+  const matrizPdfPage1 = [
+    { y: 565, cells: [{ x: MX[0], text: 'CEMIG Distribuição S.A.' }, { x: MX[11], text: 'Pág. 1/2' }] },
+    { y: 552, cells: [{ x: MX[0], text: 'Seqüência de Leitura Executada' }] },
+    { y: 538, cells: [{ x: MX[0], text: 'Unidade de Leitura: 09102801' }] },
+    { y: 525, cells: [{ x: MX[0], text: 'Leiturista: 5JL' }] },
+    {
+      y: 508,
+      cells: [
+        { x: MX[0], text: 'Unidade' },
+        { x: MX[1], text: 'Medidor' },
+        { x: MX[2], text: 'T. Reg' },
+        { x: MX[3], text: 'OC' },
+        { x: MX[4], text: 'C' },
+        { x: MX[5], text: 'Data' },
+        { x: MX[6], text: 'Hora' },
+        { x: MX[7], text: 'A Exec.' },
+        { x: MX[8], text: 'Exec.' },
+        { x: MX[9], text: 'Leit. Ant.' },
+        { x: MX[10], text: 'Leit. Exec' },
+        { x: MX[11], text: 'Imp.' },
+        { x: MX[12], text: 'Apres.' },
+      ],
+    },
+    { y: 496, cells: [{ x: MX[0], text: 'Consumidora' }] },
+    {
+      y: 484,
+      cells: [
+        { x: MX[0], text: 'Cliente' },
+        { x: MX[6], text: 'Endereço' },
+        { x: MX[12], text: 'Qtd Dig.' },
+      ],
+    },
+    // Medidor 1 (APG176044248)
+    {
+      y: 465,
+      cells: [
+        { x: MX[0], text: '2.796.450.018-02' },
+        { x: MX[1], text: 'APG176044248' },
+        { x: MX[2], text: '03' },
+        { x: MX[3], text: '1800' },
+        { x: MX[5], text: '17/11/2026' },
+        { x: MX[6], text: '09:11' },
+        { x: MX[7], text: '10' },
+        { x: MX[8], text: '10' },
+        { x: MX[9], text: '1000' },
+        { x: MX[10], text: '1186' },
+        { x: MX[12], text: '00' },
+      ],
+    },
+    { y: 453, cells: [{ x: MX[5], text: '9:11:05 AM' }, { x: MX[6], text: 'RUA ALPHA, 100 - CENTRO' }] },
+    { y: 441, cells: [{ x: MX[0], text: 'CARLOS DA SILVA' }, { x: MX[3], text: '123.456.789-00' }, { x: MX[12], text: '1' }] },
+    // Medidor 2 (APG176044249)
+    {
+      y: 422,
+      cells: [
+        { x: MX[0], text: '2.796.450.019-02' },
+        { x: MX[1], text: 'APG176044249' },
+        { x: MX[2], text: '04' },
+        { x: MX[3], text: '1801' },
+        { x: MX[5], text: '17/11/2026' },
+        { x: MX[6], text: '10:25' },
+        { x: MX[7], text: '20' },
+        { x: MX[8], text: '20' },
+        { x: MX[9], text: '500' },
+        { x: MX[10], text: '540' },
+        { x: MX[12], text: 'N' },
+      ],
+    },
+    { y: 410, cells: [{ x: MX[5], text: '10:25:00 AM' }, { x: MX[6], text: 'AV BRASIL, 200 - BAIRRO' }] },
+    { y: 398, cells: [{ x: MX[0], text: 'MARIA OLIVEIRA' }, { x: MX[3], text: '987.654.321-00' }, { x: MX[12], text: '2' }] },
+  ];
+
+  const matrizPdfPage2 = [
+    { y: 565, cells: [{ x: MX[0], text: 'CEMIG Distribuição S.A.' }, { x: MX[11], text: 'Pág. 2/2' }] },
+    { y: 552, cells: [{ x: MX[0], text: 'Seqüência de Leitura Executada' }] },
+    { y: 538, cells: [{ x: MX[0], text: 'Unidade de Leitura: 09102891' }] },
+    { y: 525, cells: [{ x: MX[0], text: 'Leiturista: 4MW' }] },
+    // Medidor 3 Rural (MED_RURAL_0)
+    {
+      y: 495,
+      cells: [
+        { x: MX[0], text: '2.796.450.020-02' },
+        { x: MX[1], text: 'MED_RURAL_0' },
+        { x: MX[2], text: '01' },
+        { x: MX[3], text: '1802' },
+        { x: MX[5], text: '17/11/2026' },
+        { x: MX[6], text: '11:40' },
+        { x: MX[7], text: '1' },
+        { x: MX[8], text: '1' },
+        { x: MX[9], text: '200' },
+        { x: MX[10], text: '250' },
+        { x: MX[12], text: '00' },
+      ],
+    },
+    { y: 483, cells: [{ x: MX[5], text: '11:40:00 AM' }, { x: MX[6], text: 'FAZENDA BOA VISTA, KM 5' }] },
+    { y: 471, cells: [{ x: MX[0], text: 'JOAO RURAL' }, { x: MX[3], text: '111.222.333-44' }, { x: MX[12], text: '1' }] },
+  ];
+
+  const matrizPdfBuf = await buildPdfTableBuffer([matrizPdfPage1, matrizPdfPage2]);
+
+  // Gerar Excel 010 equivalente para comparar paridade exata PDF vs Excel
+  const equivWb = new ExcelJS.Workbook();
+  const equivWs = equivWb.addWorksheet('Leitura');
+  const setEq = (r: number, c: number, v: string) => {
+    const cell = equivWs.getRow(r).getCell(c);
+    cell.value = v;
+    cell.numFmt = '@';
+  };
+  let eqR = 1;
+  for (const row of [...matrizPdfPage1, ...matrizPdfPage2]) {
+    for (const c of row.cells) {
+      const colIdx = MX.findIndex((xVal) => Math.abs(xVal - c.x) < 2) + 1;
+      if (colIdx >= 1) setEq(eqR, colIdx, c.text);
+    }
+    eqR++;
+  }
+  const equivExcelBuf = Buffer.from(await equivWb.xlsx.writeBuffer());
+
+  // Consistencia.pdf realista multi-coluna desalinhado:
+  // - Banner + "L. Min" / "Observação" acima de "Medidor"
+  // - Colunas extras: Unidade/Endereço (RUA A, 53 CX), CTE (001, 10/26, CX 1), L. Mi / nimo
+  // - Medidor com sufixo colado pelo PDF ("APG176044248 01 03" -> "APG176044248")
+  // - Código "08140" deslocado à direita em Motivo, "26 | desligado" preservado, duplicata e cabeçalho repetido na pág. 2 ignorados
+  const consistenciaPdfBuf = await buildPdfTableBuffer(
+    [
+      [
+        { y: 660, cells: [{ x: 25, text: 'CEMIG DISTRIBUICAO S.A.' }, { x: 420, text: 'L. Min' }] },
+        { y: 635, cells: [{ x: 25, text: 'Relatorio de Consistencia' }, { x: 420, text: 'Observação' }] },
+        { y: 610, cells: [{ x: 25, text: 'Unidade' }, { x: 110, text: 'Medidor' }, { x: 240, text: 'CTE' }, { x: 420, text: 'Motivo' }] },
+        { y: 585, cells: [{ x: 110, text: 'Filtro: Todos' }, { x: 240, text: '001' }, { x: 420, text: '00048' }] },
+        { y: 560, cells: [{ x: 25, text: '123456' }, { x: 110, text: 'APG176044248 01 03' }, { x: 240, text: '001' }, { x: 420, text: 'Leitura Confirmada em Campo ()' }] },
+        { y: 535, cells: [{ x: 25, text: 'RUA A, 53 CX' }, { x: 240, text: '10/26' }, { x: 520, text: '08140' }] },
+        { y: 510, cells: [{ x: 25, text: '12194' }, { x: 240, text: '11448' }, { x: 350, text: 'nimo' }] },
+        { y: 485, cells: [{ x: 25, text: '123457' }, { x: 110, text: 'APG176044249' }, { x: 240, text: 'CX 1' }, { x: 420, text: 'CONS-OK-PDF' }] },
+        { y: 460, cells: [{ x: 110, text: '26' }, { x: 240, text: '133' }, { x: 420, text: 'desligado' }] },
+      ],
+      [
+        { y: 660, cells: [{ x: 25, text: 'CEMIG DISTRIBUICAO S.A.' }, { x: 420, text: 'Pag. 2/2' }] },
+        { y: 635, cells: [{ x: 110, text: 'Medidor' }, { x: 240, text: 'CTE' }, { x: 420, text: 'Motivo' }] },
+        { y: 610, cells: [{ x: 350, text: 'nimo' }] },
+        { y: 585, cells: [{ x: 25, text: '123456' }, { x: 110, text: 'APG176044248 01 03' }, { x: 240, text: '001' }, { x: 420, text: 'Leitura Confirmada em Campo ()' }] },
+      ],
+    ],
+    { pageHeight: 720 },
+  );
+
+  // Nosb.pdf multi-página sujo (banner linhas 1..3 + cabeçalho "Medidor" / "Cod. Ocor. Imp." na linha 4):
+  // - Preserva zeros à esquerda ("047"), descarta linha com Col A vazia e código solto em B, elimina duplicatas
+  const nosbPdfBuf = await buildPdfTableBuffer(
+    [
+      [
+        { y: 660, cells: [{ x: 30, text: 'CEMIG DISTRIBUICAO S.A.' }, { x: 240, text: 'Pag. 1/2' }] },
+        { y: 635, cells: [{ x: 30, text: 'Relatorio NOSB / Impedimento' }, { x: 240, text: 'Ref: 03/2026' }] },
+        { y: 610, cells: [{ x: 30, text: 'UL: 11268M' }, { x: 240, text: 'Contrato' }] },
+        { y: 585, cells: [{ x: 30, text: 'Medidor' }, { x: 240, text: 'Cod. Ocor. Imp.' }] },
+        { y: 560, cells: [{ x: 30, text: 'APG176044248' }, { x: 240, text: '047' }] },
+        { y: 535, cells: [{ x: 240, text: '999' }] }, // código solto em B sem Medidor em A -> deve ser ignorado
+      ],
+      [
+        { y: 660, cells: [{ x: 30, text: 'CEMIG DISTRIBUICAO S.A.' }, { x: 240, text: 'Pag. 2/2' }] },
+        { y: 585, cells: [{ x: 30, text: 'Medidor' }, { x: 240, text: 'Cod. Ocor. Imp.' }] },
+        { y: 560, cells: [{ x: 30, text: 'MED_RURAL_0' }, { x: 240, text: 'NOSB-RURAL-PDF' }] },
+        { y: 535, cells: [{ x: 30, text: 'APG176044248' }, { x: 240, text: '047' }] }, // duplicata na página 2
+      ],
+    ],
+  );
+
+  // Fotos.pdf com 12 colunas (mantida intacta: Sub Fotos)
+  const fotosXs = Array.from({ length: 12 }, (_, i) => 22 + i * 65);
+  const fotosVerts = [18, ...fotosXs.slice(1).map((x) => x - 4), 22 + 12 * 65];
+  const fotosPdfBuf = await buildPdfTableBuffer(
+    [[
+      {
+        y: 540,
+        cells: fotosXs.map((x, idx) => ({
+          x,
+          text: idx === 1 ? 'Medidor' : idx === 11 ? 'Fotos' : `F${idx}`,
+        })),
+      },
+      {
+        y: 520,
+        cells: fotosXs.map((x, idx) => ({
+          x,
+          text: idx === 1 ? 'APG176044248' : idx === 11 ? 'PEND' : `V${idx}`,
+        })),
+      },
+      {
+        y: 500,
+        cells: fotosXs.map((x, idx) => ({
+          x,
+          text: idx === 1 ? 'MED_RURAL_0' : idx === 11 ? 'PEND' : `V${idx}`,
+        })),
+      },
+      {
+        y: 480,
+        cells: fotosXs.map((x, idx) => ({
+          x,
+          text: idx === 1 ? 'APG176044248' : idx === 11 ? 'PEND' : `V${idx}`, // duplicata
+        })),
+      },
+    ]],
+    { drawVerticalXs: fotosVerts, pageWidth: 842 },
+  );
+
+  // Planilhas Excel equivalentes mantendo exatamente a estrutura VBA de 2 colunas
+  const makePairXlsx = async (rows: Array<[string, string]>) => {
+    const wb = new ExcelJS.Workbook();
+    const ws = wb.addWorksheet('Dados');
+    rows.forEach(([a, b], i) => {
+      const cA = ws.getRow(i + 1).getCell(1);
+      const cB = ws.getRow(i + 1).getCell(2);
+      cA.value = a;
+      cB.value = b;
+      cA.numFmt = '@';
+      cB.numFmt = '@';
+    });
+    return Buffer.from(await wb.xlsx.writeBuffer());
+  };
+  const consEquivXlsx = await makePairXlsx([
+    ['L. Min', 'Observação'],
+    ['Relatorio de Consistencia', '03/2026'],
+    ['Medidor', 'Motivo'],
+    ['APG176044248', 'Leitura Confirmada em Campo ()'],
+    ['', '08140'],
+    ['APG176044249', 'CONS-OK-PDF'],
+    ['26', 'desligado'],
+    ['APG176044248', 'Leitura Confirmada em Campo ()'],
+  ]);
+  const nosbEquivXlsx = await makePairXlsx([
+    ['CEMIG DISTRIBUICAO S.A.', ''],
+    ['Relatorio NOSB', '03/2026'],
+    ['', ''],
+    ['Medidor', 'Cod. Ocor. Imp.'],
+    ['APG176044248', '047'],
+    ['', '999'],
+    ['', ''],
+    ['MED_RURAL_0', 'NOSB-RURAL-PDF'],
+    ['APG176044248', '047'],
+  ]);
+  const fotosEquivXlsx = await makePairXlsx([
+    ['Medidor', 'Fotos'],
+    ['APG176044248', 'PEND'],
+    ['MED_RURAL_0', 'PEND'],
+    ['APG176044248', 'PEND'],
+  ]);
+
+  const excelParityRes = await processCemigWorkbook(equivExcelBuf, null, {
+    consistenciaBuffer: consEquivXlsx,
+    nosbBuffer: nosbEquivXlsx,
+    fotosBuffer: fotosEquivXlsx,
+  });
+  const pdfFullRes = await processCemigWorkbook(matrizPdfBuf, null, {
+    matrizFileName: '010.pdf',
+    consistenciaBuffer: consistenciaPdfBuf,
+    consistenciaFileName: 'Consistencia.pdf',
+    nosbBuffer: nosbPdfBuf,
+    nosbFileName: 'Nosb.pdf',
+    fotosBuffer: fotosPdfBuf,
+    fotosFileName: 'Fotos.pdf',
+  });
+
+  // 15.1 Paridade exata dos dados tratados (Matriz + auxiliares PDF vs Excel equivalente)
+  assert.equal(pdfFullRes.stats.finalRows, excelParityRes.stats.finalRows, 'Matriz PDF deve gerar mesma quantidade de linhas do Excel');
+  assert.equal(pdfFullRes.stats.ruralCount, excelParityRes.stats.ruralCount);
+  assert.equal(pdfFullRes.stats.urbanoCount, excelParityRes.stats.urbanoCount);
+  assert.deepEqual(
+    pdfFullRes.preview.rows,
+    excelParityRes.preview.rows,
+    'Todas as 20+ colunas da tabela tratada via PDF devem coincidir 100% com o Excel',
+  );
+
+  // 15.2 Conferir Filtros preenchido com Consistencia, Nosb e Fotos preservando estrutura exata do VBA
+  const pdfRowCarlos = pdfFullRes.preview.rows.find((r) => r[1] === 'APG176044248')!;
+  const pdfRowMaria = pdfFullRes.preview.rows.find((r) => r[1] === 'APG176044249')!;
+  const pdfRowRural = pdfFullRes.preview.rows.find((r) => r[1] === 'MED_RURAL_0')!;
+  assert.equal(pdfRowCarlos[17], 'Leitura Confirmada em Campo ()', 'Consistencia.pdf preserva texto sem concatenar código 08140');
+  assert.equal(pdfRowCarlos[18], '047', 'Nosb.pdf preserva zero à esquerda ("047") em APG176044248');
+  assert.equal(pdfRowCarlos[19], 'OK', 'Fotos.pdf aplicado e preenchido com OK em APG176044248');
+  assert.equal(pdfRowMaria[17], 'CONS-OK-PDF', 'Consistencia.pdf aplicado em APG176044249');
+  assert.equal(pdfRowMaria[19], 'N-OK', 'Fallback N-OK quando ausente no Fotos.pdf');
+  assert.equal(pdfRowRural[18], 'NOSB-RURAL-PDF', 'Nosb.pdf multi-página aplicado em MED_RURAL_0');
+  assert.equal(pdfRowRural[19], 'OK', 'Fotos.pdf preenchido com OK em MED_RURAL_0');
+
+  const pdfOutWb = new ExcelJS.Workbook();
+  await pdfOutWb.xlsx.load(new Uint8Array(pdfFullRes.outputBuffer).buffer);
+  const excelOutWb = new ExcelJS.Workbook();
+  await excelOutWb.xlsx.load(new Uint8Array(excelParityRes.outputBuffer).buffer);
+
+  const pdfFiltros = pdfOutWb.getWorksheet('Filtros')!;
+  const excelFiltros = excelOutWb.getWorksheet('Filtros')!;
+  for (const addr of ['D1', 'E1', 'D2', 'E2', 'D3', 'E3', 'D4', 'E4', 'D5', 'E5', 'D6', 'G1', 'H1', 'G2', 'H2', 'G3', 'H3', 'G4', 'J2', 'K2', 'J3', 'K3', 'J4', 'K4', 'J5']) {
+    assert.equal(
+      pdfFiltros.getCell(addr).value,
+      excelFiltros.getCell(addr).value,
+      `Célula Filtros!${addr} deve ser idêntica entre PDF e Excel`,
+    );
+  }
+  assert.equal(pdfFiltros.getCell('D1').value, 'Medidor');
+  assert.equal(pdfFiltros.getCell('E1').value, 'Motivo');
+  assert.equal(pdfFiltros.getCell('D2').value, 'APG176044248');
+  assert.equal(pdfFiltros.getCell('E2').value, 'Leitura Confirmada em Campo ()');
+  assert.equal(pdfFiltros.getCell('D3').value, null, 'Linha quebrada mantém D vazio');
+  assert.equal(pdfFiltros.getCell('E3').value, '08140', 'Código "08140" preservado na linha abaixo em E');
+  assert.equal(pdfFiltros.getCell('D4').value, 'APG176044249');
+  assert.equal(pdfFiltros.getCell('E4').value, 'CONS-OK-PDF');
+  assert.equal(pdfFiltros.getCell('D5').value, '26', 'Número "26" preservado em D');
+  assert.equal(pdfFiltros.getCell('E5').value, 'desligado');
+  assert.equal(pdfFiltros.getCell('D6').value, null, 'Sem sobras duplicadas após remoção de duplicatas');
+  assert.equal(pdfFiltros.getCell('G1').value, 'Nosb');
+  assert.equal(pdfFiltros.getCell('H1').value, 'Cod. Ocor. Imp.');
+  assert.equal(pdfFiltros.getCell('G2').value, 'APG176044248');
+  assert.equal(pdfFiltros.getCell('H2').value, '047', 'Zero à esquerda preservado no Nosb');
+  assert.equal(pdfFiltros.getCell('G3').value, 'MED_RURAL_0', 'Código solto sem Col A foi descartado antes de MED_RURAL_0');
+  assert.equal(pdfFiltros.getCell('H3').value, 'NOSB-RURAL-PDF');
+  assert.equal(pdfFiltros.getCell('G4').value, null, 'Sem sobras duplicadas após limpeza de Nosb');
+  assert.equal(pdfFiltros.getCell('J2').value, 'APG176044248');
+  assert.equal(pdfFiltros.getCell('K2').value, 'OK');
+  assert.equal(pdfFiltros.getCell('J3').value, 'MED_RURAL_0');
+  assert.equal(pdfFiltros.getCell('K3').value, 'OK');
+  assert.equal(pdfFiltros.getCell('J4').value, 'APG176044248', 'Registros repetidos mantidos em Fotos para bater com o total do PDF');
+  assert.equal(pdfFiltros.getCell('K4').value, 'OK');
+  assert.equal(pdfFiltros.getCell('J5').value, null, 'Sem lixo extra após registros de Fotos');
+
+  // 15.2b Consistencia.pdf com menos de 2 colunas -> erro claro "A tabela do PDF não pôde ser lida corretamente."
+  const oneColConsPdf = await buildPdfTableBuffer([
+    [
+      { y: 560, cells: [{ x: 30, text: 'TextoSemSegundaColuna' }] },
+      { y: 540, cells: [{ x: 30, text: 'OutroTextoSolto' }] },
+    ],
+  ]);
+  await assert.rejects(
+    () => processCemigWorkbook(equivExcelBuf, null, { consistenciaBuffer: oneColConsPdf, consistenciaFileName: 'Cons1Col.pdf' }),
+    (err: unknown) =>
+      err instanceof PdfConversionError &&
+      err.message.includes('A tabela do PDF não pôde ser lida corretamente.'),
+    'Consistencia.pdf com menos de 2 colunas deve retornar mensagem clara',
+  );
+
+  // 15.2c Layout bruto CEMIG de 15 colunas (VBA Sub Consistencia completo com Shift:=xlUp x2 na coluna B)
+  const consVbaRawWb = new ExcelJS.Workbook();
+  const consVbaWs = consVbaRawWb.addWorksheet('Planilha1');
+  const pad15 = (colA: string, colB: string, colCte: string, colL: string) => {
+    const r = Array.from({ length: 15 }, () => '');
+    r[0] = colA;
+    r[1] = colB;
+    r[3] = colCte;
+    r[11] = colL;
+    return r;
+  };
+  const vbaRows15 = [
+    pad15('CEMIG Consistencia', '', '', ''),
+    pad15('', '', '', 'L. Min'),
+    pad15('', '', '', 'Observação'),
+    pad15('Unidade', 'Medidor', 'CTE', ''),
+    pad15('', '', '', ''),
+    pad15('', 'Cons. Médio', '', 'Motivo'),
+    pad15('1001', 'GPC262103413', '001', '00048'),
+    pad15('RUA A, 53 CX', '', '10/26', ''),
+    pad15('12194', '0', '11448', 'Leitura Confirmada em Campo ()'),
+    pad15('1002', 'AMH161105485', '001', '08140'),
+    pad15('RUA SIDONIO VELOSO, 56', '', 'CX 1', ''),
+    pad15('', '0', '', 'Leitura Confirmada em Campo ()'),
+    pad15('1003', 'AME120201893', '001', '06182'),
+    pad15('', '', '', ''),
+    pad15('RUA X', '26', '', 'Leitura Confirmada em Campo ()'),
+    pad15('1004', 'AMN233152047', '001', '03149'),
+    pad15('', '', '', 'desligado'),
+    pad15('1005', 'ARI172007154', '001', 'Impedimento de Leitura'),
+    pad15('', '', '', '51764'),
+    pad15('', '872', '', 'Leitura Confirmada e Acertada'),
+    pad15('', '', '', '07639'),
+    pad15('', '', '', ''),
+  ];
+  vbaRows15.forEach((vals, idx) => {
+    const rObj = consVbaWs.getRow(idx + 1);
+    vals.forEach((v, cIdx) => {
+      if (v !== '') {
+        rObj.getCell(cIdx + 1).value = v;
+        rObj.getCell(cIdx + 1).numFmt = '@';
+      }
+    });
+  });
+  const consVbaRawBuf = Buffer.from(await consVbaRawWb.xlsx.writeBuffer());
+  const vbaRes = await processCemigWorkbook(equivExcelBuf, null, { consistenciaBuffer: consVbaRawBuf });
+  const vbaOutWb = new ExcelJS.Workbook();
+  await vbaOutWb.xlsx.load(new Uint8Array(vbaRes.outputBuffer).buffer);
+  const vbaFiltros = vbaOutWb.getWorksheet('Filtros')!;
+  const extractedVbaDE: Array<[unknown, unknown]> = [];
+  for (let r = 1; r <= 20; r++) {
+    const dVal = vbaFiltros.getCell(`D${r}`).value;
+    const eVal = vbaFiltros.getCell(`E${r}`).value;
+    if (dVal !== null || eVal !== null) {
+      extractedVbaDE.push([dVal, eVal]);
+    }
+  }
+  assert.deepEqual(extractedVbaDE, [
+    ['Medidor', 'Motivo'],
+    [null, '00048'],
+    ['Cons. Médio', null],
+    ['GPC262103413', 'Leitura Confirmada em Campo ()'],
+    [null, '08140'],
+    ['0', null],
+    ['AMH161105485', 'Leitura Confirmada em Campo ()'],
+    [null, '06182'],
+    ['AME120201893', 'Leitura Confirmada em Campo ()'],
+    [null, '03149'],
+    ['26', 'desligado'],
+    ['AMN233152047', 'Impedimento de Leitura'],
+    [null, '51764'],
+    ['ARI172007154', 'Leitura Confirmada e Acertada'],
+    [null, '07639'],
+    ['872', null],
+  ]);
+  assert.ok(
+    !extractedVbaDE.some(([d, e]) => String(d ?? '').includes('RUA') || String(e ?? '').includes('10/26') || String(e ?? '') === 'CTE'),
+    'Nunca deve vazar endereços ou coluna CTE para Filtros D:E',
+  );
+
+  // 15.2d Limpeza rigorosa de Consistencia: junção de Motivo quebrado ("consumo m?" + "nimo" -> "consumo mínimo"),
+  // rejeição de 12194/CX/AP/CS/Pág./10-26/CTE/nimo órfão e normalização de códigos ARI/ARS
+  const dirtyPairConsXlsx = await makePairXlsx([
+    ['L. Min', 'Observação'],
+    ['Medidor', 'Motivo'],
+    ['', 'nimo'],
+    ['12194', '11448'],
+    ['CX 1', 'AP 13'],
+    ['CS 10', '10/26'],
+    ['Pág. 10/64', 'CTE'],
+    ['RUA SIDONIO VELOSO, 56', '001'],
+    ['ARS247007169 01 03', 'Ligação nova com consumo maior que 40 vezes o consumo m?'],
+    ['', 'nimo'],
+    ['ARI 172007154', 'Nota de Leiturista'],
+    ['', '08140'],
+    ['26', 'desligado'],
+  ]);
+  const dirtyConsRes = await processCemigWorkbook(equivExcelBuf, null, { consistenciaBuffer: dirtyPairConsXlsx });
+  const dirtyConsWb = new ExcelJS.Workbook();
+  await dirtyConsWb.xlsx.load(new Uint8Array(dirtyConsRes.outputBuffer).buffer);
+  const dirtyFiltros = dirtyConsWb.getWorksheet('Filtros')!;
+  const dirtyExtractedDE: Array<[unknown, unknown]> = [];
+  for (let r = 1; r <= 12; r++) {
+    const dv = dirtyFiltros.getCell(`D${r}`).value;
+    const ev = dirtyFiltros.getCell(`E${r}`).value;
+    if (dv !== null || ev !== null) dirtyExtractedDE.push([dv, ev]);
+  }
+  assert.deepEqual(dirtyExtractedDE, [
+    ['Medidor', 'Motivo'],
+    ['ARS247007169', 'Ligação nova com consumo maior que 40 vezes o consumo mínimo'],
+    ['ARI172007154', 'Nota de Leiturista'],
+    [null, '08140'],
+    ['26', 'desligado'],
+  ]);
+
+  // 15.2e Erro amigável quando Consistencia (PDF ou Excel) não contém a coluna "Medidor" nem códigos válidos
+  const noMedidorPdf = await buildPdfTableBuffer([
+    [
+      { y: 560, cells: [{ x: 30, text: 'Relatorio Sem Medidor' }, { x: 240, text: 'Observacao' }] },
+      { y: 540, cells: [{ x: 30, text: '12194' }, { x: 240, text: '10/26' }] },
+    ],
+  ]);
+  await assert.rejects(
+    () => processCemigWorkbook(equivExcelBuf, null, { consistenciaBuffer: noMedidorPdf, consistenciaFileName: 'SemMedidor.pdf' }),
+    (err: unknown) =>
+      err instanceof PdfConversionError &&
+      err.message.includes('Não foi possível encontrar a coluna "Medidor" na planilha de Consistência.'),
+    'Consistencia.pdf sem coluna Medidor deve retornar erro amigável',
+  );
+  const noMedidorXlsx = await makePairXlsx([
+    ['Relatorio Qualquer', 'Observação'],
+    ['12194', '10/26'],
+  ]);
+  await assert.rejects(
+    () => processCemigWorkbook(equivExcelBuf, null, { consistenciaBuffer: noMedidorXlsx, consistenciaFileName: 'SemMedidor.xlsx' }),
+    (err: unknown) =>
+      err instanceof CemigValidationError &&
+      err.message.includes('Não foi possível encontrar a coluna "Medidor" na planilha de Consistência.'),
+    'Consistencia.xlsx sem coluna Medidor deve retornar erro amigável',
+  );
+
+  // 15.2f Alinhamento quando o Motivo caiu na linha abaixo do Medidor (com "0" ou vazio na Col A e número como 12319/08140 na linha seguinte)
+  const shiftedConsXlsx = await makePairXlsx([
+    ['L. Min', 'L. Max'],
+    ['Medidor', 'Motivo'],
+    ['AMP255451778', ''],
+    ['0', 'Possibilidade de erro de leitura a maior'],
+    ['', '12319'],
+    ['ARI172007154', ''],
+    ['', 'Impedimento de Leitura'],
+    ['', '08140'],
+    ['26', 'desligado'],
+    ['Pág. 10/64', 'nimo'],
+  ]);
+  const shiftedRes = await processCemigWorkbook(equivExcelBuf, null, { consistenciaBuffer: shiftedConsXlsx });
+  const shiftedWb = new ExcelJS.Workbook();
+  await shiftedWb.xlsx.load(new Uint8Array(shiftedRes.outputBuffer).buffer);
+  const shiftedFiltros = shiftedWb.getWorksheet('Filtros')!;
+  const shiftedDE: Array<[unknown, unknown]> = [];
+  for (let r = 1; r <= 12; r++) {
+    const dv = shiftedFiltros.getCell(`D${r}`).value;
+    const ev = shiftedFiltros.getCell(`E${r}`).value;
+    if (dv !== null || ev !== null) shiftedDE.push([dv, ev]);
+  }
+  assert.deepEqual(shiftedDE, [
+    ['Medidor', 'Motivo'],
+    ['AMP255451778', 'Possibilidade de erro de leitura a maior'],
+    ['0', null],
+    [null, '12319'],
+    ['ARI172007154', 'Impedimento de Leitura'],
+    [null, '08140'],
+    ['26', 'desligado'],
+  ]);
+
+  // 15.2g PDF de Consistencia em 1 coluna / célula colada ("AMP255451778 Possibilidade de erro...") separado via Regex + alinhamento
+  const oneColGluedConsPdf = await buildPdfTableBuffer(
+    [
+      [
+        { y: 650, cells: [{ x: 30, text: 'L. Min' }] },
+        { y: 630, cells: [{ x: 30, text: 'Medidor Motivo' }] },
+        { y: 610, cells: [{ x: 30, text: 'AMP255451778 Possibilidade de erro de leitura a maior' }] },
+        { y: 590, cells: [{ x: 30, text: '0' }] },
+        { y: 570, cells: [{ x: 30, text: '12319' }] },
+        { y: 550, cells: [{ x: 30, text: 'ARI172007154' }] },
+        { y: 530, cells: [{ x: 30, text: 'Leitura Confirmada em Campo ()' }] },
+        { y: 510, cells: [{ x: 30, text: '08140' }] },
+      ],
+    ],
+    { pageHeight: 720 },
+  );
+  const oneColGluedRes = await processCemigWorkbook(equivExcelBuf, null, {
+    consistenciaBuffer: oneColGluedConsPdf,
+    consistenciaFileName: 'Cons1ColGlued.pdf',
+  });
+  const oneColGluedWb = new ExcelJS.Workbook();
+  await oneColGluedWb.xlsx.load(new Uint8Array(oneColGluedRes.outputBuffer).buffer);
+  const oneColGluedFiltros = oneColGluedWb.getWorksheet('Filtros')!;
+  const oneColGluedDE: Array<[unknown, unknown]> = [];
+  for (let r = 1; r <= 10; r++) {
+    const dv = oneColGluedFiltros.getCell(`D${r}`).value;
+    const ev = oneColGluedFiltros.getCell(`E${r}`).value;
+    if (dv !== null || ev !== null) oneColGluedDE.push([dv, ev]);
+  }
+  assert.deepEqual(oneColGluedDE, [
+    ['Medidor', 'Motivo'],
+    ['AMP255451778', 'Possibilidade de erro de leitura a maior'],
+    ['0', null],
+    [null, '12319'],
+    ['ARI172007154', 'Leitura Confirmada em Campo ()'],
+    [null, '08140'],
+  ]);
+
+  // 15.2h Buracos múltiplos (linhas em branco / "0" / números) entre Medidor e Motivo -> Shift Up até 3 linhas mantendo "0" e códigos abaixo
+  const gappedConsXlsx = await makePairXlsx([
+    ['L. Min', 'Observação'],
+    ['Medidor', 'Motivo'],
+    ['GPC262103413', ''],
+    ['', ''],
+    ['', 'Leitura Confirmada em Campo ()'],
+    ['', '08140'],
+    ['AMH161105485', ''],
+    ['0', ''],
+    ['', ''],
+    ['', 'Leitura Confirmada em Campo ()'],
+    ['', '06182'],
+    ['26', 'desligado'],
+  ]);
+  const gappedRes = await processCemigWorkbook(equivExcelBuf, null, { consistenciaBuffer: gappedConsXlsx });
+  const gappedWb = new ExcelJS.Workbook();
+  await gappedWb.xlsx.load(new Uint8Array(gappedRes.outputBuffer).buffer);
+  const gappedFiltros = gappedWb.getWorksheet('Filtros')!;
+  const gappedDE: Array<[unknown, unknown]> = [];
+  for (let r = 1; r <= 12; r++) {
+    const dv = gappedFiltros.getCell(`D${r}`).value;
+    const ev = gappedFiltros.getCell(`E${r}`).value;
+    if (dv !== null || ev !== null) gappedDE.push([dv, ev]);
+  }
+  assert.deepEqual(gappedDE, [
+    ['Medidor', 'Motivo'],
+    ['GPC262103413', 'Leitura Confirmada em Campo ()'],
+    [null, '08140'],
+    ['AMH161105485', 'Leitura Confirmada em Campo ()'],
+    ['0', null],
+    [null, '06182'],
+    ['26', 'desligado'],
+  ]);
+
+  // 15.2i Consistencia_Exportada.xlsx (15 colunas exatas, 3 linhas por registro com L. Min / Observação / Motivo na Col L e quebra de página)
+  const makeExportedConsRow = (
+    a: string,
+    b: string,
+    cToK: Partial<Record<number, string>>,
+    l: string,
+    mToO?: [string, string, string],
+  ): string[] => {
+    const r = Array.from({ length: 15 }, () => '');
+    r[0] = a;
+    r[1] = b;
+    for (const [idxStr, val] of Object.entries(cToK)) {
+      r[Number(idxStr)] = val ?? '';
+    }
+    r[11] = l;
+    if (mToO) {
+      r[12] = mToO[0];
+      r[13] = mToO[1];
+      r[14] = mToO[2];
+    }
+    return r;
+  };
+  const consExportadaWb = new ExcelJS.Workbook();
+  const consExportadaWs = consExportadaWb.addWorksheet('Planilha1');
+  const consExportadaRows: string[][] = [
+    makeExportedConsRow('CEMIG Distribuição S.A.', '', {}, ''),
+    makeExportedConsRow('Contrato: 99999', '', {}, 'Pág. 1/2'),
+    makeExportedConsRow(
+      'Instalação',
+      'Medidor',
+      { 2: 'ML', 3: 'Reg.', 4: 'CTE', 5: 'D', 6: 'Classe', 7: 'Fases', 8: 'Sit', 9: 'C', 10: 'OC' },
+      'L. Min',
+      ['L. Max', 'L. Ant', 'L. Atual'],
+    ),
+    makeExportedConsRow('Endereço', '', { 2: 'Mês/Ano' }, 'Observação'),
+    makeExportedConsRow('Diferença', 'Cons. Médio', { 4: 'Cons. Apur', 5: 'Consumos' }, 'Motivo'),
+    makeExportedConsRow('1001', 'GPC262103413', { 4: '001' }, '00048'),
+    makeExportedConsRow('RUA A, 10', '', { 2: '03/2026' }, ''),
+    makeExportedConsRow('12194', '0', { 4: '0' }, 'Leitura Confirmada em Campo ()'),
+    makeExportedConsRow('1002', 'AMH161105485', { 4: '001' }, '08140'),
+    makeExportedConsRow('RUA B, 20', '', { 2: '03/2026' }, ''),
+    makeExportedConsRow('0', '0', { 4: '0' }, 'Leitura Confirmada em Campo ()'),
+    makeExportedConsRow('CEMIG Distribuição S.A.', '', {}, ''),
+    makeExportedConsRow('Contrato: 99999', '', {}, 'Pág. 2/2'),
+    makeExportedConsRow(
+      'Instalação',
+      'Medidor',
+      { 2: 'ML', 3: 'Reg.', 4: 'CTE', 5: 'D', 6: 'Classe', 7: 'Fases', 8: 'Sit', 9: 'C', 10: 'OC' },
+      'L. Min',
+      ['L. Max', 'L. Ant', 'L. Atual'],
+    ),
+    makeExportedConsRow('Endereço', '', { 2: 'Mês/Ano' }, 'Observação'),
+    makeExportedConsRow('Diferença', 'Cons. Médio', { 4: 'Cons. Apur', 5: 'Consumos' }, 'Motivo'),
+    makeExportedConsRow('1003', 'AME120201893', { 4: '001' }, '06182'),
+    makeExportedConsRow('RUA C, 30', '', { 2: '03/2026' }, ''),
+    makeExportedConsRow('0', '26', { 4: '26' }, 'Leitura Confirmada em Campo ()'),
+    makeExportedConsRow('1004', 'AMN233152047', { 4: '001' }, '03149'),
+    makeExportedConsRow('RUA D, 40', '', { 2: '03/2026' }, 'desligado'),
+    makeExportedConsRow('0', '0', { 4: '0' }, 'Impedimento de Leitura'),
+    makeExportedConsRow('1005', 'ARI172007154', { 4: '001' }, '51764'),
+    makeExportedConsRow('RUA E, 50', '', { 2: '03/2026' }, ''),
+    makeExportedConsRow('0', '872', { 4: '872' }, 'Leitura Confirmada e Acertada'),
+  ];
+  consExportadaRows.forEach((vals, idx) => {
+    const rObj = consExportadaWs.getRow(idx + 1);
+    vals.forEach((v, cIdx) => {
+      if (v !== '') {
+        rObj.getCell(cIdx + 1).value = v;
+        rObj.getCell(cIdx + 1).numFmt = '@';
+      }
+    });
+  });
+  const consExportadaBuf = Buffer.from(await consExportadaWb.xlsx.writeBuffer());
+  const consExportadaRes = await processCemigWorkbook(equivExcelBuf, null, {
+    consistenciaBuffer: consExportadaBuf,
+    consistenciaFileName: 'Consistencia_Exportada.xlsx',
+  });
+  const consExportadaOutWb = new ExcelJS.Workbook();
+  await consExportadaOutWb.xlsx.load(new Uint8Array(consExportadaRes.outputBuffer).buffer);
+  const consExportadaFiltros = consExportadaOutWb.getWorksheet('Filtros')!;
+  const consExportadaDE: Array<[unknown, unknown]> = [];
+  for (let r = 1; r <= 20; r++) {
+    const dv = consExportadaFiltros.getCell(`D${r}`).value;
+    const ev = consExportadaFiltros.getCell(`E${r}`).value;
+    if (dv !== null || ev !== null) consExportadaDE.push([dv, ev]);
+  }
+  assert.deepEqual(consExportadaDE, [
+    ['Medidor', 'Motivo'],
+    [null, '00048'],
+    ['Cons. Médio', null],
+    ['GPC262103413', 'Leitura Confirmada em Campo ()'],
+    [null, '08140'],
+    ['0', null],
+    ['AMH161105485', 'Leitura Confirmada em Campo ()'],
+    [null, '06182'],
+    ['AME120201893', 'Leitura Confirmada em Campo ()'],
+    [null, '03149'],
+    ['26', 'desligado'],
+    ['AMN233152047', 'Impedimento de Leitura'],
+    [null, '51764'],
+    ['ARI172007154', 'Leitura Confirmada e Acertada'],
+    ['872', null],
+  ]);
+
+  // 15.2j Alinhamento universal de Consistencia.pdf (3 linhas por bloco sem deslocamento de cabeçalho B4,
+  // número de leitura 08140 na linha do Medidor + L. Min em valCol+1 + Motivo na 3ª linha com 26/872/662 + consumo m?/nimo)
+  const block3Pdf = await buildPdfTableBuffer(
+    [
+      [
+        { y: 680, cells: [{ x: 25, text: 'CEMIG DISTRIBUICAO S.A.' }, { x: 540, text: 'Pag. 1/1' }] },
+        { y: 655, cells: [{ x: 25, text: 'Instalação' }, { x: 95, text: 'Medidor' }, { x: 410, text: 'Motivo' }, { x: 540, text: 'L. Min' }] },
+        { y: 635, cells: [{ x: 95, text: 'GPC262103413' }, { x: 410, text: '08140' }] },
+        { y: 615, cells: [{ x: 25, text: 'RUA A, 10' }] },
+        { y: 595, cells: [{ x: 95, text: '0' }, { x: 410, text: 'Leitura Confirmada em Campo ()' }] },
+        { y: 575, cells: [{ x: 95, text: 'AME120201893' }, { x: 540, text: '06182' }] },
+        { y: 555, cells: [{ x: 25, text: 'RUA B, 20' }] },
+        { y: 535, cells: [{ x: 95, text: '26' }, { x: 410, text: 'Leitura Confirmada em Campo ()' }] },
+        { y: 515, cells: [{ x: 95, text: 'ARI172007154' }, { x: 540, text: '07639' }] },
+        { y: 495, cells: [{ x: 25, text: 'RUA C, 30' }, { x: 410, text: 'Ligação nova com consumo maior que 40 vezes o consumo m?' }] },
+        { y: 475, cells: [{ x: 410, text: 'nimo' }] },
+        { y: 455, cells: [{ x: 95, text: '872' }] },
+        { y: 435, cells: [{ x: 95, text: 'APK258126399' }, { x: 540, text: '05220' }] },
+        { y: 415, cells: [{ x: 410, text: 'Leitura Confirmada em Campo ()' }] },
+        { y: 395, cells: [{ x: 95, text: '662' }] },
+      ],
+    ],
+    { pageHeight: 720 },
+  );
+  const block3Res = await processCemigWorkbook(equivExcelBuf, null, {
+    consistenciaBuffer: block3Pdf,
+    consistenciaFileName: 'Consistencia3Linhas.pdf',
+  });
+  const block3OutWb = new ExcelJS.Workbook();
+  await block3OutWb.xlsx.load(new Uint8Array(block3Res.outputBuffer).buffer);
+  const block3Filtros = block3OutWb.getWorksheet('Filtros')!;
+  const block3DE: Array<[unknown, unknown]> = [];
+  for (let r = 1; r <= 20; r++) {
+    const dv = block3Filtros.getCell(`D${r}`).value;
+    const ev = block3Filtros.getCell(`E${r}`).value;
+    if (dv !== null || ev !== null) block3DE.push([dv, ev]);
+  }
+  assert.deepEqual(block3DE, [
+    ['Medidor', 'Motivo'],
+    ['GPC262103413', 'Leitura Confirmada em Campo ()'],
+    [null, '08140'],
+    ['0', null],
+    ['AME120201893', 'Leitura Confirmada em Campo ()'],
+    [null, '06182'],
+    ['26', null],
+    ['ARI172007154', 'Ligação nova com consumo maior que 40 vezes o consumo mínimo'],
+    [null, '07639'],
+    ['872', null],
+    ['APK258126399', 'Leitura Confirmada em Campo ()'],
+    [null, '05220'],
+    ['662', null],
+  ]);
+
+  // 15.2k Arquivo de 14 colunas exportado do PDF (A=Medidor, B=ML, C=Reg., ..., K=L.Min/Consumos, L=Observação/Motivo, N=L.Atual)
+  // Testando o exato layout de 14 colunas relatado: Observação na Linha 1 (L), Motivo na Linha 2 (L), Cons. Médio na Linha 3 (A)
+  // com Motivo/vazio em (L), desligado competindo com Motivo na linha de baixo, e Motivo genérico em "872".
+  const make14ColRow = (
+    a: string,
+    b: string,
+    c: string,
+    k: string,
+    l: string,
+    n: string,
+    eToJ?: Partial<Record<number, string>>,
+  ): string[] => {
+    const r = Array.from({ length: 14 }, () => '');
+    r[0] = a;
+    r[1] = b;
+    r[2] = c;
+    if (eToJ) {
+      for (const [idxStr, v] of Object.entries(eToJ)) {
+        r[Number(idxStr)] = v ?? '';
+      }
+    }
+    r[10] = k;
+    r[11] = l;
+    r[13] = n;
+    return r;
+  };
+
+  const cons14ColWb = new ExcelJS.Workbook();
+  const cons14ColWs = cons14ColWb.addWorksheet('Planilha1');
+  const cons14ColRows: string[][] = [
+    make14ColRow('CEMIG DISTRIBUICAO S.A.', '', '', '', '', 'Pág. 1/1'),
+    make14ColRow('Medidor', 'ML', 'Reg.', 'L. Min', 'Observação', 'L. Atual', { 3: 'CTE' }),
+    make14ColRow('', '', '', '', 'Motivo', '', { 4: 'Mês/Ano' }),
+    make14ColRow('Cons. Médio', '', '', '', '', '', { 4: 'Consumos' }),
+    make14ColRow('GPC262103413', '01', '01', '00048', '', '00120', { 3: '001' }),
+    make14ColRow('', '', '', '', '', '', { 4: '03/2026' }),
+    make14ColRow('0', '', '', '', 'Leitura Confirmada em Campo ()', '', { 4: '0' }),
+    make14ColRow('AMH161105485', '01', '01', '08140', '', '08300', { 3: '001' }),
+    make14ColRow('', '', '', '', '', '', { 4: '03/2026' }),
+    make14ColRow('0', '', '', '', 'Leitura Confirmada em Campo ()', '', { 4: '0' }),
+    make14ColRow('AME120201893', '01', '01', '06182', '', '06208', { 3: '001' }),
+    make14ColRow('', '', '', '', 'desligado', '', { 4: '03/2026' }),
+    make14ColRow('26', '', '', '', 'Leitura Confirmada em Campo ()', '', { 4: '26' }),
+    make14ColRow('ARI172007154', '01', '01', '07639', '', '08511', { 3: '001' }),
+    make14ColRow('', '', '', '', '', '', { 4: '03/2026' }),
+    make14ColRow('872', '', '', '', 'Medidor travado', '', { 4: '872' }),
+  ];
+  cons14ColRows.forEach((vals, idx) => {
+    const rObj = cons14ColWs.getRow(idx + 1);
+    vals.forEach((v, cIdx) => {
+      if (v !== '') {
+        rObj.getCell(cIdx + 1).value = v;
+        rObj.getCell(cIdx + 1).numFmt = '@';
+      }
+    });
+  });
+  const cons14ColBuf = Buffer.from(await cons14ColWb.xlsx.writeBuffer());
+  const cons14ColRes = await processCemigWorkbook(equivExcelBuf, null, {
+    consistenciaBuffer: cons14ColBuf,
+    consistenciaFileName: 'Consistencia_14col.xlsx',
+  });
+  const cons14OutWb = new ExcelJS.Workbook();
+  await cons14OutWb.xlsx.load(new Uint8Array(cons14ColRes.outputBuffer).buffer);
+  const cons14Filtros = cons14OutWb.getWorksheet('Filtros')!;
+  const cons14DE: Array<[unknown, unknown]> = [];
+  for (let r = 1; r <= 20; r++) {
+    const dv = cons14Filtros.getCell(`D${r}`).value;
+    const ev = cons14Filtros.getCell(`E${r}`).value;
+    if (dv !== null || ev !== null) cons14DE.push([dv, ev]);
+  }
+  assert.deepEqual(cons14DE, [
+    ['Medidor', 'Motivo'],
+    ['Cons. Médio', null],
+    ['GPC262103413', 'Leitura Confirmada em Campo ()'],
+    [null, '00048'],
+    ['0', null],
+    ['AMH161105485', 'Leitura Confirmada em Campo ()'],
+    [null, '08140'],
+    ['AME120201893', 'Leitura Confirmada em Campo ()'],
+    [null, '06182'],
+    [null, 'desligado'],
+    ['26', null],
+    ['ARI172007154', 'Medidor travado'],
+    [null, '07639'],
+    ['872', null],
+  ]);
+
+  // 15.2l PDF/Excel de 14 colunas com Motivo repetido na linha de Cons. Médio (padrão VBA de deslocamento de 2 linhas na Col L)
+  const cons14ShiftedWb = new ExcelJS.Workbook();
+  const cons14ShiftedWs = cons14ShiftedWb.addWorksheet('Planilha1');
+  const cons14ShiftedRows: string[][] = [
+    make14ColRow('Medidor', 'ML', 'Reg.', '', 'Observação', 'L. Atual', { 3: 'CTE' }),
+    make14ColRow('', '', '', '', 'Motivo', '', { 4: 'Mês/Ano' }),
+    make14ColRow('Cons. Médio', '', '', '', 'Motivo', '', { 4: 'Consumos' }),
+    make14ColRow('GPC262103413', '01', '01', '', '00048', '00120', { 3: '001' }),
+    make14ColRow('', '', '', '', '', '', { 4: '03/2026' }),
+    make14ColRow('0', '', '', '', 'Leitura Confirmada em Campo ()', '', { 4: '0' }),
+    make14ColRow('AME120201893', '01', '01', '', '08140', '08300', { 3: '001' }),
+    make14ColRow('', '', '', '', '', '', { 4: '03/2026' }),
+    make14ColRow('26', '', '', '', 'Leitura Confirmada em Campo ()', '', { 4: '26' }),
+    make14ColRow('AMN233152047', '01', '01', '', '03149', '03200', { 3: '001' }),
+    make14ColRow('', '', '', '', 'desligado', '', { 4: '03/2026' }),
+    make14ColRow('0', '', '', '', 'Impedimento de Leitura', '', { 4: '0' }),
+    make14ColRow('ARI172007154', '01', '01', '', '51764', '52636', { 3: '001' }),
+    make14ColRow('', '', '', '', '', '', { 4: '03/2026' }),
+    make14ColRow('872', '', '', '', 'Leitura Confirmada e Acertada', '', { 4: '872' }),
+  ];
+  cons14ShiftedRows.forEach((vals, idx) => {
+    const rObj = cons14ShiftedWs.getRow(idx + 1);
+    vals.forEach((v, cIdx) => {
+      if (v !== '') {
+        rObj.getCell(cIdx + 1).value = v;
+        rObj.getCell(cIdx + 1).numFmt = '@';
+      }
+    });
+  });
+  const cons14ShiftedBuf = Buffer.from(await cons14ShiftedWb.xlsx.writeBuffer());
+  const cons14ShiftedRes = await processCemigWorkbook(equivExcelBuf, null, {
+    consistenciaBuffer: cons14ShiftedBuf,
+    consistenciaFileName: 'Consistencia_14col_VBA.xlsx',
+  });
+  const cons14ShiftedOutWb = new ExcelJS.Workbook();
+  await cons14ShiftedOutWb.xlsx.load(new Uint8Array(cons14ShiftedRes.outputBuffer).buffer);
+  const cons14ShiftedFiltros = cons14ShiftedOutWb.getWorksheet('Filtros')!;
+  const cons14ShiftedDE: Array<[unknown, unknown]> = [];
+  for (let r = 1; r <= 20; r++) {
+    const dv = cons14ShiftedFiltros.getCell(`D${r}`).value;
+    const ev = cons14ShiftedFiltros.getCell(`E${r}`).value;
+    if (dv !== null || ev !== null) cons14ShiftedDE.push([dv, ev]);
+  }
+  assert.deepEqual(cons14ShiftedDE, [
+    ['Medidor', 'Motivo'],
+    [null, '00048'],
+    ['Cons. Médio', null],
+    ['GPC262103413', 'Leitura Confirmada em Campo ()'],
+    [null, '08140'],
+    ['0', null],
+    ['AME120201893', 'Leitura Confirmada em Campo ()'],
+    [null, '03149'],
+    ['26', 'desligado'],
+    ['AMN233152047', 'Impedimento de Leitura'],
+    [null, '51764'],
+    ['ARI172007154', 'Leitura Confirmada e Acertada'],
+    ['872', null],
+  ]);
+
+  // 15.2m PDF real de 14 colunas (paisagem) com Medidor em Col A, L. Min em Col K e Observação/Motivo em Col L
+  const pdf14Xs = [22, 85, 115, 145, 175, 200, 230, 260, 285, 310, 345, 410, 620, 700];
+  const cons14PdfBuf = await buildPdfTableBuffer(
+    [
+      [
+        { y: 540, cells: [{ x: pdf14Xs[0], text: 'Medidor' }, { x: pdf14Xs[1], text: 'ML' }, { x: pdf14Xs[2], text: 'Reg.' }, { x: pdf14Xs[3], text: 'CTE' }, { x: pdf14Xs[10], text: 'L. Min' }, { x: pdf14Xs[11], text: 'Observação' }, { x: pdf14Xs[12], text: 'L. Max' }, { x: pdf14Xs[13], text: 'L. Atual' }] },
+        { y: 522, cells: [{ x: pdf14Xs[4], text: 'Mês/Ano' }, { x: pdf14Xs[11], text: 'Motivo' }] },
+        { y: pdf14Xs[0] ? 504 : 504, cells: [{ x: pdf14Xs[0], text: 'Cons. Médio' }, { x: pdf14Xs[4], text: 'Consumos' }] },
+        { y: 486, cells: [{ x: pdf14Xs[0], text: 'GPC262103413' }, { x: pdf14Xs[1], text: '01' }, { x: pdf14Xs[2], text: '01' }, { x: pdf14Xs[3], text: '001' }, { x: pdf14Xs[10], text: '08140' }, { x: pdf14Xs[12], text: '08300' }, { x: pdf14Xs[13], text: '08250' }] },
+        { y: 468, cells: [{ x: pdf14Xs[4], text: '03/2026' }] },
+        { y: 450, cells: [{ x: pdf14Xs[0], text: '0' }, { x: pdf14Xs[11], text: 'Leitura Confirmada em Campo ()' }] },
+        { y: 432, cells: [{ x: pdf14Xs[0], text: 'ARI172007154' }, { x: pdf14Xs[1], text: '01' }, { x: pdf14Xs[10], text: '07639' }, { x: pdf14Xs[13], text: '08511' }] },
+        { y: 414, cells: [{ x: pdf14Xs[11], text: 'Leitura Confirmada e Acertada' }] },
+        { y: 396, cells: [{ x: pdf14Xs[0], text: '872' }] },
+      ],
+    ],
+    { pageWidth: 842, pageHeight: 595 },
+  );
+  const cons14PdfRes = await processCemigWorkbook(equivExcelBuf, null, {
+    consistenciaBuffer: cons14PdfBuf,
+    consistenciaFileName: 'Consistencia14.pdf',
+  });
+  const cons14PdfOutWb = new ExcelJS.Workbook();
+  await cons14PdfOutWb.xlsx.load(new Uint8Array(cons14PdfRes.outputBuffer).buffer);
+  const cons14PdfFiltros = cons14PdfOutWb.getWorksheet('Filtros')!;
+  const cons14PdfDE: Array<[unknown, unknown]> = [];
+  for (let r = 1; r <= 15; r++) {
+    const dv = cons14PdfFiltros.getCell(`D${r}`).value;
+    const ev = cons14PdfFiltros.getCell(`E${r}`).value;
+    if (dv !== null || ev !== null) cons14PdfDE.push([dv, ev]);
+  }
+  assert.deepEqual(cons14PdfDE, [
+    ['Medidor', 'Motivo'],
+    ['Cons. Médio', null],
+    ['GPC262103413', 'Leitura Confirmada em Campo ()'],
+    [null, '08140'],
+    ['0', null],
+    ['ARI172007154', 'Leitura Confirmada e Acertada'],
+    [null, '07639'],
+    ['872', null],
+  ]);
+
+  // 15.2n PDF real de 15 colunas multi-página (paisagem) com L. Min / Observação / Motivo na Col L,
+  // contadores 0/26/872 alinhados à direita sob Cons. Médio, desligado em Observação (AMN), Liga??o... m? + linha extra nimo na pág. 2,
+  // seguido de outro medidor (APK258126399) mantendo 100% do alinhamento VBA e rejeitando sujeira de endereço/contrato/Pág.
+  const pdf15Xs = [20, 72, 130, 152, 175, 200, 222, 245, 268, 288, 308, 345, 585, 650, 720];
+  const cons15PdfBuf = await buildPdfTableBuffer(
+    [
+      [
+        { y: 565, cells: [{ x: pdf15Xs[0], text: 'CEMIG Distribuição S.A.' }, { x: pdf15Xs[11], text: 'Contrato: 99999' }, { x: pdf15Xs[14], text: 'Pág. 1/2' }] },
+        {
+          y: 545,
+          cells: [
+            { x: pdf15Xs[0], text: 'Instalação' },
+            { x: pdf15Xs[1], text: 'Medidor' },
+            { x: pdf15Xs[2], text: 'ML' },
+            { x: pdf15Xs[3], text: 'Reg.' },
+            { x: pdf15Xs[4], text: 'CTE' },
+            { x: pdf15Xs[11], text: 'L. Min' },
+            { x: pdf15Xs[12], text: 'L. Max' },
+            { x: pdf15Xs[13], text: 'L. Ant' },
+            { x: pdf15Xs[14], text: 'L. Atual' },
+          ],
+        },
+        { y: 530, cells: [{ x: pdf15Xs[0], text: 'Endereço' }, { x: pdf15Xs[4], text: 'Mês/Ano' }, { x: pdf15Xs[11], text: 'Observação' }] },
+        { y: 515, cells: [{ x: pdf15Xs[0], text: 'Diferença' }, { x: pdf15Xs[1], text: 'Cons. Médio' }, { x: pdf15Xs[4], text: 'Consumos' }, { x: pdf15Xs[11], text: 'Motivo' }] },
+        { y: 495, cells: [{ x: pdf15Xs[0], text: '1001' }, { x: pdf15Xs[1], text: 'GPC262103413' }, { x: pdf15Xs[4], text: '001' }, { x: pdf15Xs[11], text: '00048' }, { x: pdf15Xs[12], text: '00120' }] },
+        { y: 480, cells: [{ x: pdf15Xs[0], text: 'RUA ALPHA, 10' }, { x: pdf15Xs[4], text: '03/2026' }] },
+        { y: 465, cells: [{ x: pdf15Xs[0], text: '12194' }, { x: pdf15Xs[1] + 35, text: '0' }, { x: pdf15Xs[4], text: '0' }, { x: pdf15Xs[11], text: 'Leitura Confirmada em Campo ()' }] },
+        { y: 445, cells: [{ x: pdf15Xs[0], text: '1002' }, { x: pdf15Xs[1], text: 'AME120201893' }, { x: pdf15Xs[4], text: '001' }, { x: pdf15Xs[11], text: '06182' }] },
+        { y: 430, cells: [{ x: pdf15Xs[0], text: 'RUA BETA, 20' }, { x: pdf15Xs[4], text: '03/2026' }] },
+        { y: 415, cells: [{ x: pdf15Xs[0], text: '0' }, { x: pdf15Xs[1] + 32, text: '26' }, { x: pdf15Xs[4], text: '26' }, { x: pdf15Xs[11], text: 'Leitura Confirmada em Campo ()' }] },
+        { y: 395, cells: [{ x: pdf15Xs[0], text: '1003' }, { x: pdf15Xs[1], text: 'AMN233152047' }, { x: pdf15Xs[4], text: '001' }, { x: pdf15Xs[11], text: '03149' }] },
+        { y: 380, cells: [{ x: pdf15Xs[0], text: 'RUA DELTA, 25' }, { x: pdf15Xs[4], text: '03/2026' }, { x: pdf15Xs[11], text: 'desligado' }] },
+        { y: 365, cells: [{ x: pdf15Xs[0], text: '0' }, { x: pdf15Xs[1] + 35, text: '0' }, { x: pdf15Xs[4], text: '0' }, { x: pdf15Xs[11], text: 'Impedimento de Leitura' }] },
+      ],
+      [
+        { y: 565, cells: [{ x: pdf15Xs[0], text: 'CEMIG Distribuição S.A.' }, { x: pdf15Xs[11], text: 'Contrato: 99999' }, { x: pdf15Xs[14], text: 'Pág. 2/2' }] },
+        { y: 545, cells: [{ x: pdf15Xs[0], text: 'Instalação' }, { x: pdf15Xs[1], text: 'Medidor' }, { x: pdf15Xs[11], text: 'L. Min' }] },
+        { y: 530, cells: [{ x: pdf15Xs[0], text: 'Endereço' }, { x: pdf15Xs[11], text: 'Observação' }] },
+        { y: 515, cells: [{ x: pdf15Xs[0], text: 'Diferença' }, { x: pdf15Xs[1], text: 'Cons. Médio' }, { x: pdf15Xs[11], text: 'Motivo' }] },
+        { y: 495, cells: [{ x: pdf15Xs[0], text: '1004' }, { x: pdf15Xs[1], text: 'ARI172007154' }, { x: pdf15Xs[4], text: '001' }, { x: pdf15Xs[11], text: '51764' }] },
+        { y: 480, cells: [{ x: pdf15Xs[0], text: 'RUA GAMMA, 30' }, { x: pdf15Xs[4], text: '03/2026' }] },
+        { y: 465, cells: [{ x: pdf15Xs[0], text: '0' }, { x: pdf15Xs[1] + 30, text: '872' }, { x: pdf15Xs[11], text: 'Liga??o nova com consumo maior que 40 vezes o consumo m?' }] },
+        { y: 450, cells: [{ x: pdf15Xs[11], text: 'nimo' }] },
+        { y: 430, cells: [{ x: pdf15Xs[0], text: '1005' }, { x: pdf15Xs[1], text: 'APK258126399' }, { x: pdf15Xs[4], text: '001' }, { x: pdf15Xs[11], text: '07639' }] },
+        { y: 415, cells: [{ x: pdf15Xs[0], text: 'RUA OMEGA, 40' }] },
+        { y: 400, cells: [{ x: pdf15Xs[0], text: '0' }, { x: pdf15Xs[1] + 35, text: '0' }, { x: pdf15Xs[11], text: 'Leitura Confirmada e Acertada' }] },
+      ],
+    ],
+    { pageWidth: 842, pageHeight: 595 },
+  );
+  const cons15PdfRes = await processCemigWorkbook(equivExcelBuf, null, {
+    consistenciaBuffer: cons15PdfBuf,
+    consistenciaFileName: 'Consistencia15.pdf',
+  });
+  const cons15PdfOutWb = new ExcelJS.Workbook();
+  await cons15PdfOutWb.xlsx.load(new Uint8Array(cons15PdfRes.outputBuffer).buffer);
+  const cons15PdfFiltros = cons15PdfOutWb.getWorksheet('Filtros')!;
+  const cons15PdfDE: Array<[unknown, unknown]> = [];
+  for (let r = 1; r <= 25; r++) {
+    const dv = cons15PdfFiltros.getCell(`D${r}`).value;
+    const ev = cons15PdfFiltros.getCell(`E${r}`).value;
+    if (dv !== null || ev !== null) cons15PdfDE.push([dv, ev]);
+  }
+  assert.deepEqual(cons15PdfDE, [
+    ['Medidor', 'Motivo'],
+    [null, '00048'],
+    ['Cons. Médio', null],
+    ['GPC262103413', 'Leitura Confirmada em Campo ()'],
+    [null, '06182'],
+    ['0', null],
+    ['AME120201893', 'Leitura Confirmada em Campo ()'],
+    [null, '03149'],
+    ['26', 'desligado'],
+    ['AMN233152047', 'Impedimento de Leitura'],
+    [null, '51764'],
+    ['ARI172007154', 'Ligação nova com consumo maior que 40 vezes o consumo mínimo'],
+    [null, '07639'],
+    ['872', null],
+    ['APK258126399', 'Leitura Confirmada e Acertada'],
+  ]);
+
+  // 15.2o PDF de 15 colunas com blocos de 3 a 5 linhas por cliente (quebra de endereço + números extras + quebra "nimo"),
+  // cabeçalho composto "L. Min L. Max L. Ant", "Pág. 10/65", e alinhamento exato da Seção 3 (02269 / 4+desligado / AMP230304116...).
+  const pdf15BlockXs = [20, 72, 130, 152, 175, 200, 222, 245, 268, 288, 308, 345, 585, 650, 720];
+  const cons15Blocks3to5PdfBuf = await buildPdfTableBuffer(
+    [
+      [
+        { y: 565, cells: [{ x: pdf15BlockXs[0], text: 'CEMIG Distribuição S.A.' }, { x: pdf15BlockXs[1], text: 'Unidade de Leitura: 09102801' }, { x: pdf15BlockXs[14], text: 'Pág. 10/65' }] },
+        {
+          y: 545,
+          cells: [
+            { x: pdf15BlockXs[0], text: 'Instalação' },
+            { x: pdf15BlockXs[1], text: 'Medidor' },
+            { x: pdf15BlockXs[2], text: 'ML' },
+            { x: pdf15BlockXs[4], text: 'CTE' },
+            { x: pdf15BlockXs[11], text: 'L. Min' },
+            { x: pdf15BlockXs[12], text: 'L. Max' },
+            { x: pdf15BlockXs[13], text: 'L. Ant' },
+            { x: pdf15BlockXs[14], text: 'L. Atual' },
+          ],
+        },
+        { y: 530, cells: [{ x: pdf15BlockXs[0], text: 'Endereço' }, { x: pdf15BlockXs[4], text: 'Mês/Ano' }, { x: pdf15BlockXs[11], text: 'Observação' }] },
+        { y: 515, cells: [{ x: pdf15BlockXs[0], text: 'Diferença' }, { x: pdf15BlockXs[1], text: 'Cons. Médio' }, { x: pdf15BlockXs[4], text: 'Consumos' }, { x: pdf15BlockXs[11], text: 'Motivo' }] },
+        // Cliente anterior com Cons. Médio = 4 (bloco de 4 linhas: extra endereço + número solto)
+        { y: 495, cells: [{ x: pdf15BlockXs[0], text: '1000' }, { x: pdf15BlockXs[1], text: 'GPC262103413' }, { x: pdf15BlockXs[4], text: '001' }, { x: pdf15BlockXs[11], text: '00048' }] },
+        { y: 480, cells: [{ x: pdf15BlockXs[0], text: 'RUA ZERO, 1' }, { x: pdf15BlockXs[4], text: '03/2026' }] },
+        { y: 465, cells: [{ x: pdf15BlockXs[0], text: 'COMPLEMENTO CASA B' }, { x: pdf15BlockXs[4], text: '11448' }] },
+        { y: 450, cells: [{ x: pdf15BlockXs[0], text: '12194' }, { x: pdf15BlockXs[1] + 35, text: '4' }, { x: pdf15BlockXs[4], text: '4' }, { x: pdf15BlockXs[11], text: 'Leitura Confirmada em Campo ()' }] },
+        // Cliente 1: AMP230304116 (bloco de 5 linhas: extra endereço + lixo L. Min L. Max L. Ant + número solto)
+        { y: 430, cells: [{ x: pdf15BlockXs[0], text: '1001' }, { x: pdf15BlockXs[1], text: 'AMP230304116' }, { x: pdf15BlockXs[4], text: '001' }, { x: pdf15BlockXs[11], text: '02269' }] },
+        { y: 415, cells: [{ x: pdf15BlockXs[0], text: 'RUA UM, 10' }, { x: pdf15BlockXs[11], text: 'desligado' }] },
+        { y: 400, cells: [{ x: pdf15BlockXs[0], text: 'BAIRRO CENTRO' }, { x: pdf15BlockXs[4], text: '11448' }, { x: pdf15BlockXs[11], text: 'L. Min L. Max L. Ant' }] },
+        { y: 385, cells: [{ x: pdf15BlockXs[0], text: '98765' }, { x: pdf15BlockXs[1] + 35, text: '0' }, { x: pdf15BlockXs[11], text: 'Impedimento de Leitura' }] },
+        { y: 370, cells: [{ x: pdf15BlockXs[0], text: 'CX 1' }, { x: pdf15BlockXs[4], text: '12194' }] },
+      ],
+      [
+        { y: 565, cells: [{ x: pdf15BlockXs[0], text: 'CEMIG Distribuição S.A.' }, { x: pdf15BlockXs[1], text: 'Contrato: 99999' }, { x: pdf15BlockXs[14], text: 'Pág. 11/65' }] },
+        { y: 545, cells: [{ x: pdf15BlockXs[0], text: 'Instalação' }, { x: pdf15BlockXs[1], text: 'Medidor' }, { x: pdf15BlockXs[11], text: 'L. Min' }] },
+        { y: 530, cells: [{ x: pdf15BlockXs[0], text: 'Endereço' }, { x: pdf15BlockXs[11], text: 'Observação' }] },
+        { y: 515, cells: [{ x: pdf15BlockXs[0], text: 'Diferença' }, { x: pdf15BlockXs[1], text: 'Cons. Médio' }, { x: pdf15BlockXs[11], text: 'Motivo' }] },
+        // Cliente 2: AMP230304114 (3 linhas)
+        { y: 495, cells: [{ x: pdf15BlockXs[0], text: '1002' }, { x: pdf15BlockXs[1], text: 'AMP230304114' }, { x: pdf15BlockXs[4], text: '001' }, { x: pdf15BlockXs[11], text: '01739' }] },
+        { y: 480, cells: [{ x: pdf15BlockXs[0], text: 'RUA DOIS, 20' }, { x: pdf15BlockXs[11], text: 'desligado' }] },
+        { y: 465, cells: [{ x: pdf15BlockXs[0], text: '12194' }, { x: pdf15BlockXs[1] + 35, text: '0' }, { x: pdf15BlockXs[11], text: 'Impedimento de Leitura' }] },
+        // Cliente 3: API222044100 (4 linhas com quebra m? + nimo)
+        { y: 445, cells: [{ x: pdf15BlockXs[0], text: '1003' }, { x: pdf15BlockXs[1], text: 'API222044100' }, { x: pdf15BlockXs[4], text: '001' }, { x: pdf15BlockXs[11], text: '08124' }] },
+        { y: 430, cells: [{ x: pdf15BlockXs[0], text: 'RUA TRES, 30' }, { x: pdf15BlockXs[11], text: 'desligado' }] },
+        { y: 415, cells: [{ x: pdf15BlockXs[0], text: '0' }, { x: pdf15BlockXs[1] + 35, text: '872' }, { x: pdf15BlockXs[11], text: 'Liga??o nova com consumo maior que 40 vezes o consumo m?' }] },
+        { y: 400, cells: [{ x: pdf15BlockXs[11], text: 'nimo' }] },
+      ],
+    ],
+    { pageWidth: 842, pageHeight: 595 },
+  );
+  const cons15Blocks3to5Res = await processCemigWorkbook(equivExcelBuf, null, {
+    consistenciaBuffer: cons15Blocks3to5PdfBuf,
+    consistenciaFileName: 'Consistencia_Blocos3a5.pdf',
+  });
+  const cons15Blocks3to5OutWb = new ExcelJS.Workbook();
+  await cons15Blocks3to5OutWb.xlsx.load(new Uint8Array(cons15Blocks3to5Res.outputBuffer).buffer);
+  const cons15Blocks3to5Filtros = cons15Blocks3to5OutWb.getWorksheet('Filtros')!;
+  const cons15Blocks3to5DE: Array<[unknown, unknown]> = [];
+  for (let r = 1; r <= 25; r++) {
+    const dv = cons15Blocks3to5Filtros.getCell(`D${r}`).value;
+    const ev = cons15Blocks3to5Filtros.getCell(`E${r}`).value;
+    if (dv !== null || ev !== null) cons15Blocks3to5DE.push([dv, ev]);
+  }
+  assert.deepEqual(cons15Blocks3to5DE, [
+    ['Medidor', 'Motivo'],
+    [null, '00048'],
+    ['Cons. Médio', null],
+    ['GPC262103413', 'Leitura Confirmada em Campo ()'],
+    [null, '02269'],
+    ['4', 'desligado'],
+    ['AMP230304116', 'Impedimento de Leitura'],
+    [null, '01739'],
+    ['0', 'desligado'],
+    ['AMP230304114', 'Impedimento de Leitura'],
+    [null, '08124'],
+    ['API222044100', 'Ligação nova com consumo maior que 40 vezes o consumo mínimo'],
+    ['872', null],
+  ]);
+  assert.ok(
+    !cons15Blocks3to5DE.some(
+      ([d, e]) =>
+        String(d ?? '').includes('Pág') ||
+        String(e ?? '').includes('Pág') ||
+        String(e ?? '').includes('L. Min L. Max') ||
+        String(d ?? '').includes('RUA') ||
+        String(d ?? '') === '12194' ||
+        String(e ?? '') === '11448',
+    ),
+    'Nenhum lixo de página, L. Min L. Max L. Ant, endereço ou número extra pode vazar para Filtros D:E',
+  );
+
+  // 15.2p Conjunto completo da Seção 3 (multi-página 15 colunas com 1744, 0|7133, 1744|00137, 0|20787,
+  // Leitura realizada "de longe", sub-colunas separadas à direita para Cons. Médio 0/4 vs 1744 e L. Min, e m?+nimo em ARL229103979)
+  const pdfSec3Xs = [20, 72, 130, 152, 175, 200, 222, 245, 268, 288, 308, 345, 585, 650, 720];
+  const consSec3PdfBuf = await buildPdfTableBuffer(
+    [
+      [
+        { y: 565, cells: [{ x: pdfSec3Xs[0], text: 'CEMIG Distribuição S.A.' }, { x: pdfSec3Xs[1], text: 'Unidade de Leitura: 09102801' }, { x: pdfSec3Xs[14], text: 'Pág. 10/65' }] },
+        {
+          y: 545,
+          cells: [
+            { x: pdfSec3Xs[0], text: 'Instalação' },
+            { x: pdfSec3Xs[1], text: 'Medidor' },
+            { x: pdfSec3Xs[2], text: 'ML' },
+            { x: pdfSec3Xs[4], text: 'CTE' },
+            { x: pdfSec3Xs[11], text: 'L. Min' },
+            { x: pdfSec3Xs[12], text: 'L. Max' },
+            { x: pdfSec3Xs[13], text: 'L. Ant' },
+            { x: pdfSec3Xs[14], text: 'L. Atual' },
+          ],
+        },
+        { y: 530, cells: [{ x: pdfSec3Xs[0], text: 'Endereço' }, { x: pdfSec3Xs[4], text: 'Mês/Ano' }, { x: pdfSec3Xs[11], text: 'Observação' }] },
+        { y: 515, cells: [{ x: pdfSec3Xs[0], text: 'Diferença' }, { x: pdfSec3Xs[1], text: 'Cons. Médio' }, { x: pdfSec3Xs[4], text: 'Consumos' }, { x: pdfSec3Xs[11], text: 'Motivo' }] },
+        // Cliente inicial com Cons. Médio = 4
+        { y: 495, cells: [{ x: pdfSec3Xs[0], text: '1000' }, { x: pdfSec3Xs[1], text: 'GPC262103413' }, { x: pdfSec3Xs[4], text: '001' }, { x: pdfSec3Xs[11], text: '00048' }] },
+        { y: 480, cells: [{ x: pdfSec3Xs[0], text: 'RUA ZERO, 1' }, { x: pdfSec3Xs[4], text: '03/2026' }] },
+        { y: 465, cells: [{ x: pdfSec3Xs[0], text: '12194' }, { x: pdfSec3Xs[1] + 40, text: '4' }, { x: pdfSec3Xs[11], text: 'Leitura Confirmada em Campo ()' }] },
+        // AMP230304116
+        { y: 445, cells: [{ x: pdfSec3Xs[0], text: '1001' }, { x: pdfSec3Xs[1], text: 'AMP230304116' }, { x: pdfSec3Xs[4], text: '001' }, { x: pdfSec3Xs[11], text: '02269' }] },
+        { y: 430, cells: [{ x: pdfSec3Xs[0], text: 'RUA UM, 10' }, { x: pdfSec3Xs[11], text: 'desligado' }] },
+        { y: 415, cells: [{ x: pdfSec3Xs[0], text: '0' }, { x: pdfSec3Xs[1] + 40, text: '0' }, { x: pdfSec3Xs[11], text: 'Impedimento de Leitura' }] },
+        // AMP230304114
+        { y: 395, cells: [{ x: pdfSec3Xs[0], text: '1002' }, { x: pdfSec3Xs[1], text: 'AMP230304114' }, { x: pdfSec3Xs[4], text: '001' }, { x: pdfSec3Xs[11], text: '01739' }] },
+        { y: 380, cells: [{ x: pdfSec3Xs[0], text: 'RUA DOIS, 20' }, { x: pdfSec3Xs[11], text: 'desligado' }] },
+        { y: 365, cells: [{ x: pdfSec3Xs[0], text: '0' }, { x: pdfSec3Xs[1] + 40, text: '0' }, { x: pdfSec3Xs[11], text: 'Impedimento de Leitura' }] },
+        // API222044100
+        { y: 345, cells: [{ x: pdfSec3Xs[0], text: '1003' }, { x: pdfSec3Xs[1], text: 'API222044100' }, { x: pdfSec3Xs[4], text: '001' }, { x: pdfSec3Xs[11], text: '08124' }] },
+        { y: 330, cells: [{ x: pdfSec3Xs[0], text: 'RUA TRES, 30' }, { x: pdfSec3Xs[11], text: 'desligado' }] },
+        { y: 315, cells: [{ x: pdfSec3Xs[0], text: '0' }, { x: pdfSec3Xs[1] + 40, text: '0' }, { x: pdfSec3Xs[11], text: 'Impedimento de Leitura' }] },
+        // API222044097
+        { y: 295, cells: [{ x: pdfSec3Xs[0], text: '1004' }, { x: pdfSec3Xs[1], text: 'API222044097' }, { x: pdfSec3Xs[4], text: '001' }, { x: pdfSec3Xs[11], text: '01969' }] },
+        { y: 280, cells: [{ x: pdfSec3Xs[0], text: 'RUA QUATRO, 40' }, { x: pdfSec3Xs[11], text: 'desligado' }] },
+        { y: 265, cells: [{ x: pdfSec3Xs[0], text: '0' }, { x: pdfSec3Xs[1] + 40, text: '0' }, { x: pdfSec3Xs[11], text: 'Impedimento de Leitura' }] },
+      ],
+      [
+        { y: 565, cells: [{ x: pdfSec3Xs[0], text: 'CEMIG Distribuição S.A.' }, { x: pdfSec3Xs[1], text: 'Contrato: 99999' }, { x: pdfSec3Xs[14], text: 'Pág. 11/65' }] },
+        { y: 545, cells: [{ x: pdfSec3Xs[0], text: 'Instalação' }, { x: pdfSec3Xs[1], text: 'Medidor' }, { x: pdfSec3Xs[11], text: 'L. Min' }, { x: pdfSec3Xs[12], text: 'L. Max' }] },
+        { y: 530, cells: [{ x: pdfSec3Xs[0], text: 'Endereço' }, { x: pdfSec3Xs[11], text: 'Observação' }] },
+        { y: 515, cells: [{ x: pdfSec3Xs[0], text: 'Diferença' }, { x: pdfSec3Xs[1], text: 'Cons. Médio' }, { x: pdfSec3Xs[11], text: 'Motivo' }] },
+        // ABG069134907 com Observação numérica 7133 -> deve gerar ["0", "7133"] sem separar!
+        { y: 495, cells: [{ x: pdfSec3Xs[0], text: '1005' }, { x: pdfSec3Xs[1], text: 'ABG069134907' }, { x: pdfSec3Xs[4], text: '001' }, { x: pdfSec3Xs[11], text: '07136' }] },
+        { y: 480, cells: [{ x: pdfSec3Xs[0], text: 'RUA CINCO, 50' }, { x: pdfSec3Xs[11], text: '7133' }] },
+        { y: 465, cells: [{ x: pdfSec3Xs[0], text: '0' }, { x: pdfSec3Xs[1] + 40, text: '0' }, { x: pdfSec3Xs[11], text: 'Leitura Confirmada e Acertada' }] },
+        // ARL229103979 com 1744 (4 dígitos em sub-coluna deslocada), quebra m? + nimo e L. Min 07819
+        { y: 445, cells: [{ x: pdfSec3Xs[0], text: '1006' }, { x: pdfSec3Xs[1], text: 'ARL229103979' }, { x: pdfSec3Xs[4], text: '001' }, { x: pdfSec3Xs[11], text: '07819' }] },
+        { y: 430, cells: [{ x: pdfSec3Xs[0], text: 'RUA SEIS, 60' }, { x: pdfSec3Xs[1] + 24, text: '1744' }] },
+        { y: 415, cells: [{ x: pdfSec3Xs[11], text: 'Liga??o nova com consumo maior que 40 vezes o consumo m?' }] },
+        { y: 400, cells: [{ x: pdfSec3Xs[11], text: 'nimo' }] },
+        // AMP248563738 -> 00137 alinhado com 1744 (["1744", "00137"]), desligado abaixo
+        { y: 380, cells: [{ x: pdfSec3Xs[0], text: '1007' }, { x: pdfSec3Xs[1], text: 'AMP248563738' }, { x: pdfSec3Xs[4], text: '001' }, { x: pdfSec3Xs[11] + 165, text: '00137' }] },
+        { y: 365, cells: [{ x: pdfSec3Xs[0], text: 'RUA SETE, 70' }, { x: pdfSec3Xs[11], text: 'desligado' }] },
+        { y: 350, cells: [{ x: pdfSec3Xs[0], text: '0' }, { x: pdfSec3Xs[1] + 40, text: '0' }, { x: pdfSec3Xs[11], text: 'Impedimento de Leitura' }] },
+        // ABI057036427 com Observação numérica 20787 -> ["0", "20787"]
+        { y: 330, cells: [{ x: pdfSec3Xs[0], text: '1008' }, { x: pdfSec3Xs[1], text: 'ABI057036427' }, { x: pdfSec3Xs[4], text: '001' }, { x: pdfSec3Xs[11], text: '20796' }] },
+        { y: 315, cells: [{ x: pdfSec3Xs[0], text: 'RUA OITO, 80' }, { x: pdfSec3Xs[11], text: '20787' }] },
+        { y: 300, cells: [{ x: pdfSec3Xs[0], text: '0' }, { x: pdfSec3Xs[1] + 40, text: '0' }, { x: pdfSec3Xs[11], text: 'Leitura Confirmada e Acertada' }] },
+        // AMJ164002743 com Observação com aspas -> ["0", 'Leitura realizada "de longe"']
+        { y: 280, cells: [{ x: pdfSec3Xs[0], text: '1009' }, { x: pdfSec3Xs[1], text: 'AMJ164002743' }, { x: pdfSec3Xs[4], text: '001' }, { x: pdfSec3Xs[11], text: '00870' }] },
+        { y: 265, cells: [{ x: pdfSec3Xs[0], text: 'RUA NOVE, 90' }, { x: pdfSec3Xs[11], text: 'Leitura realizada "de longe"' }] },
+        { y: 250, cells: [{ x: pdfSec3Xs[0], text: '0' }, { x: pdfSec3Xs[1] + 40, text: '0' }, { x: pdfSec3Xs[11], text: 'Leitura Confirmada e Acertada' }] },
+      ],
+    ],
+    { pageWidth: 842, pageHeight: 595 },
+  );
+  const consSec3Res = await processCemigWorkbook(equivExcelBuf, null, {
+    consistenciaBuffer: consSec3PdfBuf,
+    consistenciaFileName: 'Consistencia_Secao3_Completa.pdf',
+  });
+  const consSec3OutWb = new ExcelJS.Workbook();
+  await consSec3OutWb.xlsx.load(new Uint8Array(consSec3Res.outputBuffer).buffer);
+  const consSec3Filtros = consSec3OutWb.getWorksheet('Filtros')!;
+  const consSec3DE: Array<[unknown, unknown]> = [];
+  for (let r = 1; r <= 35; r++) {
+    const dv = consSec3Filtros.getCell(`D${r}`).value;
+    const ev = consSec3Filtros.getCell(`E${r}`).value;
+    if (dv !== null || ev !== null) consSec3DE.push([dv, ev]);
+  }
+  assert.deepEqual(consSec3DE, [
+    ['Medidor', 'Motivo'],
+    [null, '00048'],
+    ['Cons. Médio', null],
+    ['GPC262103413', 'Leitura Confirmada em Campo ()'],
+    [null, '02269'],
+    ['4', 'desligado'],
+    ['AMP230304116', 'Impedimento de Leitura'],
+    [null, '01739'],
+    ['0', 'desligado'],
+    ['AMP230304114', 'Impedimento de Leitura'],
+    [null, '08124'],
+    ['API222044100', 'Impedimento de Leitura'],
+    [null, '01969'],
+    ['API222044097', 'Impedimento de Leitura'],
+    [null, '07136'],
+    ['0', '7133'],
+    ['ABG069134907', 'Leitura Confirmada e Acertada'],
+    [null, '07819'],
+    ['0', null],
+    ['ARL229103979', 'Ligação nova com consumo maior que 40 vezes o consumo mínimo'],
+    ['1744', '00137'],
+    [null, 'desligado'],
+    ['AMP248563738', 'Impedimento de Leitura'],
+    [null, '20796'],
+    ['0', '20787'],
+    ['ABI057036427', 'Leitura Confirmada e Acertada'],
+    [null, '00870'],
+    ['0', 'Leitura realizada "de longe"'],
+    ['AMJ164002743', 'Leitura Confirmada e Acertada'],
+  ]);
+
+  // 15.2q Excel bruto de 15 colunas com L. Min na Coluna K (idx 10), Observação/Motivo na Coluna L (idx 11)
+  // e linha "12194" em Col A não apagando L. Min nem após VBA col deletes
+  const consColKWb = new ExcelJS.Workbook();
+  const consColKWs = consColKWb.addWorksheet('Planilha1');
+  const consColKRows: string[][] = [
+    makeExportedConsRow('CEMIG Distribuição S.A.', '', {}, ''),
+    makeExportedConsRow('Instalação', 'Medidor', { 4: 'CTE', 10: 'L. Min' }, '', ['L. Max', 'L. Ant', 'L. Atual']),
+    makeExportedConsRow('Endereço', '', { 2: 'Mês/Ano' }, 'Observação'),
+    makeExportedConsRow('Diferença', 'Cons. Médio', { 4: 'Cons. Apur', 5: 'Consumos' }, 'Motivo'),
+    makeExportedConsRow('1000', 'GPC262103413', { 4: '001', 10: '00048' }, ''),
+    makeExportedConsRow('RUA ZERO, 1', '', { 2: '03/2026' }, ''),
+    makeExportedConsRow('12194', '4', { 4: '4' }, 'Leitura Confirmada em Campo ()'),
+    makeExportedConsRow('1001', 'AMP230304116', { 4: '001', 10: '02269' }, ''),
+    makeExportedConsRow('RUA UM, 10', '', { 2: '03/2026' }, 'desligado'),
+    makeExportedConsRow('12194', '0', { 4: '0' }, 'Impedimento de Leitura'),
+    makeExportedConsRow('1002', 'AMP230304114', { 4: '001', 10: '01739' }, ''),
+    makeExportedConsRow('RUA DOIS, 20', '', { 2: '03/2026' }, 'desligado'),
+    makeExportedConsRow('0', '0', { 4: '0' }, 'Impedimento de Leitura'),
+    makeExportedConsRow('1007', 'AMP248563738', { 4: '001', 10: '00137' }, ''),
+    makeExportedConsRow('RUA SETE, 70', '', { 2: '03/2026' }, 'desligado'),
+    makeExportedConsRow('0', '1744', { 4: '1744' }, 'Impedimento de Leitura'),
+  ];
+  consColKRows.forEach((vals, idx) => {
+    const rObj = consColKWs.getRow(idx + 1);
+    vals.forEach((v, cIdx) => {
+      if (v !== '') {
+        rObj.getCell(cIdx + 1).value = v;
+        rObj.getCell(cIdx + 1).numFmt = '@';
+      }
+    });
+  });
+  const consColKBuf = Buffer.from(await consColKWb.xlsx.writeBuffer());
+  const consColKRes = await processCemigWorkbook(equivExcelBuf, null, { consistenciaBuffer: consColKBuf });
+  const consColKOutWb = new ExcelJS.Workbook();
+  await consColKOutWb.xlsx.load(new Uint8Array(consColKRes.outputBuffer).buffer);
+  const consColKFiltros = consColKOutWb.getWorksheet('Filtros')!;
+  const consColKDE: Array<[unknown, unknown]> = [];
+  for (let r = 1; r <= 20; r++) {
+    const dv = consColKFiltros.getCell(`D${r}`).value;
+    const ev = consColKFiltros.getCell(`E${r}`).value;
+    if (dv !== null || ev !== null) consColKDE.push([dv, ev]);
+  }
+  assert.deepEqual(consColKDE, [
+    ['Medidor', 'Motivo'],
+    [null, '00048'],
+    ['Cons. Médio', null],
+    ['GPC262103413', 'Leitura Confirmada em Campo ()'],
+    [null, '02269'],
+    ['4', 'desligado'],
+    ['AMP230304116', 'Impedimento de Leitura'],
+    [null, '01739'],
+    ['0', 'desligado'],
+    ['AMP230304114', 'Impedimento de Leitura'],
+    [null, '00137'],
+    ['AMP248563738', 'Impedimento de Leitura'],
+    ['1744', null],
+  ]);
+
+  // Excel 15-col padrão VBA com "12194" em Col B exatamente duas linhas abaixo de "08140" em Col L -> Shift Up não pode apagar "08140"
+  const consVba12194Wb = new ExcelJS.Workbook();
+  const consVba12194Ws = consVba12194Wb.addWorksheet('Planilha1');
+  const consVba12194Rows: string[][] = [
+    pad15('CEMIG Consistencia', '', '', ''),
+    pad15('', '', '', 'L. Min'),
+    pad15('', '', '', 'Observação'),
+    pad15('Unidade', 'Medidor', 'CTE', ''),
+    pad15('', '', '', ''),
+    pad15('', 'Cons. Médio', '', 'Motivo'),
+    pad15('1001', 'GPC262103413', '001', '00048'),
+    pad15('RUA A, 10', '', '', ''),
+    pad15('1002', 'AMH161105485', '001', '08140'),
+    pad15('RUA B, 20', '', '', ''),
+    pad15('', '12194', '', 'Leitura Confirmada em Campo ()'),
+  ];
+  consVba12194Rows.forEach((vals, idx) => {
+    const rObj = consVba12194Ws.getRow(idx + 1);
+    vals.forEach((v, cIdx) => {
+      if (v !== '') {
+        rObj.getCell(cIdx + 1).value = v;
+        rObj.getCell(cIdx + 1).numFmt = '@';
+      }
+    });
+  });
+  const consVba12194Buf = Buffer.from(await consVba12194Wb.xlsx.writeBuffer());
+  const consVba12194Res = await processCemigWorkbook(equivExcelBuf, null, { consistenciaBuffer: consVba12194Buf });
+  const consVba12194OutWb = new ExcelJS.Workbook();
+  await consVba12194OutWb.xlsx.load(new Uint8Array(consVba12194Res.outputBuffer).buffer);
+  const consVba12194Filtros = consVba12194OutWb.getWorksheet('Filtros')!;
+  const consVba12194DE: Array<[unknown, unknown]> = [];
+  for (let r = 1; r <= 12; r++) {
+    const dv = consVba12194Filtros.getCell(`D${r}`).value;
+    const ev = consVba12194Filtros.getCell(`E${r}`).value;
+    if (dv !== null || ev !== null) consVba12194DE.push([dv, ev]);
+  }
+  assert.ok(
+    consVba12194DE.some(([, e]) => e === '08140'),
+    'rawMaxCols === 15 não pode zerar "08140" ao limpar "12194" após VBA col deletes',
+  );
+
+  // 15.2r PDF 15 colunas com 4 linhas verticais decorativas (menos que as 15 colunas) + espaços à direita nos spans + "Cons. Médio" alinhado à direita
+  const cons4BordersPdfBuf = await buildPdfTableBuffer(
+    [
+      [
+        { y: 565, cells: [{ x: pdfSec3Xs[0], text: 'CEMIG Distribuição S.A.   ' }, { x: pdfSec3Xs[1], text: 'Unidade de Leitura: 09102801' }, { x: pdfSec3Xs[14], text: 'Pág. 10/65' }] },
+        {
+          y: 545,
+          cells: [
+            { x: pdfSec3Xs[0], text: 'Instalação   ' },
+            { x: pdfSec3Xs[1], text: 'Medidor   ' },
+            { x: pdfSec3Xs[2], text: 'ML ' },
+            { x: pdfSec3Xs[4], text: 'CTE   ' },
+            { x: pdfSec3Xs[11], text: 'L. Min   ' },
+            { x: pdfSec3Xs[12], text: 'L. Max   ' },
+            { x: pdfSec3Xs[13], text: 'L. Ant   ' },
+            { x: pdfSec3Xs[14], text: 'L. Atual' },
+          ],
+        },
+        { y: 530, cells: [{ x: pdfSec3Xs[0], text: 'Endereço' }, { x: pdfSec3Xs[4], text: 'Mês/Ano' }, { x: pdfSec3Xs[11], text: 'Observação' }] },
+        { y: 515, cells: [{ x: pdfSec3Xs[0], text: 'Diferença' }, { x: pdfSec3Xs[1] + 40, text: 'Cons. Médio' }, { x: pdfSec3Xs[4], text: 'Consumos' }, { x: pdfSec3Xs[11], text: 'Motivo' }] },
+        { y: 495, cells: [{ x: pdfSec3Xs[0], text: '1000   ' }, { x: pdfSec3Xs[1], text: 'GPC262103413   ' }, { x: pdfSec3Xs[4], text: '001   ' }, { x: pdfSec3Xs[11], text: '00048   ' }, { x: pdfSec3Xs[12], text: '00100' }] },
+        { y: 480, cells: [{ x: pdfSec3Xs[0], text: 'RUA ZERO, 1' }, { x: pdfSec3Xs[4], text: '03/2026' }] },
+        { y: 465, cells: [{ x: pdfSec3Xs[0], text: '12194   ' }, { x: pdfSec3Xs[1] + 40, text: '4   ' }, { x: pdfSec3Xs[11], text: 'Leitura Confirmada em Campo ()' }] },
+        { y: 445, cells: [{ x: pdfSec3Xs[0], text: '1001   ' }, { x: pdfSec3Xs[1], text: 'AMP230304116   ' }, { x: pdfSec3Xs[4], text: '001   ' }, { x: pdfSec3Xs[11], text: '02269   ' }, { x: pdfSec3Xs[12], text: '02300' }] },
+        { y: 430, cells: [{ x: pdfSec3Xs[0], text: 'RUA UM, 10' }, { x: pdfSec3Xs[11], text: 'desligado' }] },
+        { y: 415, cells: [{ x: pdfSec3Xs[0], text: '0' }, { x: pdfSec3Xs[1] + 40, text: '0' }, { x: pdfSec3Xs[11], text: 'Impedimento de Leitura' }] },
+        { y: 395, cells: [{ x: pdfSec3Xs[0], text: '1002   ' }, { x: pdfSec3Xs[1], text: 'AMP230304114   ' }, { x: pdfSec3Xs[4], text: '001   ' }, { x: pdfSec3Xs[11], text: '01739   ' }, { x: pdfSec3Xs[12], text: '01800' }] },
+        { y: 380, cells: [{ x: pdfSec3Xs[0], text: 'RUA DOIS, 20' }, { x: pdfSec3Xs[11], text: 'desligado' }] },
+        { y: 365, cells: [{ x: pdfSec3Xs[0], text: '0' }, { x: pdfSec3Xs[1] + 40, text: '0' }, { x: pdfSec3Xs[11], text: 'Impedimento de Leitura' }] },
+        { y: 345, cells: [{ x: pdfSec3Xs[0], text: '1005   ' }, { x: pdfSec3Xs[1], text: 'ABG069134907   ' }, { x: pdfSec3Xs[4], text: '001   ' }, { x: pdfSec3Xs[11], text: '07136   ' }, { x: pdfSec3Xs[12], text: '07200' }] },
+        { y: 330, cells: [{ x: pdfSec3Xs[0], text: 'RUA CINCO, 50' }, { x: pdfSec3Xs[11], text: '7133' }] },
+        { y: 315, cells: [{ x: pdfSec3Xs[0], text: '0' }, { x: pdfSec3Xs[1] + 40, text: '0' }, { x: pdfSec3Xs[11], text: 'Leitura Confirmada e Acertada' }] },
+        { y: 295, cells: [{ x: pdfSec3Xs[0], text: '1007   ' }, { x: pdfSec3Xs[1], text: 'AMP248563738   ' }, { x: pdfSec3Xs[4], text: '001   ' }, { x: pdfSec3Xs[11] + 165, text: '00137   ' }, { x: pdfSec3Xs[12], text: '00200' }] },
+        { y: 280, cells: [{ x: pdfSec3Xs[0], text: 'RUA SETE, 70' }, { x: pdfSec3Xs[1] + 40, text: '1744' }, { x: pdfSec3Xs[11], text: 'desligado' }] },
+        { y: 265, cells: [{ x: pdfSec3Xs[0], text: '0' }, { x: pdfSec3Xs[1] + 40, text: '0' }, { x: pdfSec3Xs[11], text: 'Impedimento de Leitura' }] },
+      ],
+    ],
+    { pageWidth: 842, pageHeight: 595, drawVerticalXs: [15, 290, 575, 825] },
+  );
+  const cons4BordersRes = await processCemigWorkbook(equivExcelBuf, null, {
+    consistenciaBuffer: cons4BordersPdfBuf,
+    consistenciaFileName: 'Consistencia_4BordasVerticais.pdf',
+  });
+  const cons4BordersOutWb = new ExcelJS.Workbook();
+  await cons4BordersOutWb.xlsx.load(new Uint8Array(cons4BordersRes.outputBuffer).buffer);
+  const cons4BordersFiltros = cons4BordersOutWb.getWorksheet('Filtros')!;
+  const cons4BordersDE: Array<[unknown, unknown]> = [];
+  for (let r = 1; r <= 25; r++) {
+    const dv = cons4BordersFiltros.getCell(`D${r}`).value;
+    const ev = cons4BordersFiltros.getCell(`E${r}`).value;
+    if (dv !== null || ev !== null) cons4BordersDE.push([dv, ev]);
+  }
+  assert.deepEqual(cons4BordersDE, [
+    ['Medidor', 'Motivo'],
+    [null, '00048'],
+    ['GPC262103413', 'Leitura Confirmada em Campo ()'],
+    [null, '02269'],
+    ['4', 'desligado'],
+    ['AMP230304116', 'Impedimento de Leitura'],
+    [null, '01739'],
+    ['0', 'desligado'],
+    ['AMP230304114', 'Impedimento de Leitura'],
+    [null, '07136'],
+    ['0', '7133'],
+    ['ABG069134907', 'Leitura Confirmada e Acertada'],
+    [null, '00137'],
+    ['AMP248563738', 'Impedimento de Leitura'],
+    ['1744', null],
+    ['0', null],
+  ]);
+
+  // 15.2s Preservação integral dos Medidores quando:
+  // (a) há linha de filtro/banner com "Medidor: Todos" antes do cabeçalho real;
+  // (b) Instalação + Medidor vêm colados em Col 0 (com ou sem espaço);
+  // (c) Medidor cai deslocado na sub-coluna vizinha (keyCol+1) ou separado por espaço ("ABG 069134907").
+  const consRecoverMetersPdfBuf = await buildPdfTableBuffer(
+    [
+      [
+        { y: 572, cells: [{ x: pdfSec3Xs[0], text: 'CEMIG Distribuição S.A.' }, { x: pdfSec3Xs[4], text: 'Medidor: Todos' }, { x: pdfSec3Xs[14], text: 'Pág. 1/1' }] },
+        {
+          y: 545,
+          cells: [
+            { x: pdfSec3Xs[0], text: 'Instalação' },
+            { x: pdfSec3Xs[1], text: 'Medidor' },
+            { x: pdfSec3Xs[4], text: 'CTE' },
+            { x: pdfSec3Xs[11], text: 'L. Min' },
+            { x: pdfSec3Xs[12], text: 'L. Max' },
+          ],
+        },
+        { y: 530, cells: [{ x: pdfSec3Xs[0], text: 'Endereço' }, { x: pdfSec3Xs[11], text: 'Observação' }] },
+        { y: 515, cells: [{ x: pdfSec3Xs[0], text: 'Diferença' }, { x: pdfSec3Xs[1], text: 'Cons. Médio' }, { x: pdfSec3Xs[11], text: 'Motivo' }] },
+        // Cliente 1: Instalação + Medidor colados COM espaço em Col 0
+        { y: 495, cells: [{ x: pdfSec3Xs[0], text: '3001234567 AMP230304116' }, { x: pdfSec3Xs[4], text: '001' }, { x: pdfSec3Xs[11], text: '02269' }] },
+        { y: 480, cells: [{ x: pdfSec3Xs[0], text: 'RUA UM, 10' }, { x: pdfSec3Xs[11], text: 'desligado' }] },
+        { y: 465, cells: [{ x: pdfSec3Xs[0], text: '0' }, { x: pdfSec3Xs[1], text: '4' }, { x: pdfSec3Xs[11], text: 'Impedimento de Leitura' }] },
+        // Cliente 2: Instalação + Medidor colados SEM espaço em Col 0
+        { y: 445, cells: [{ x: pdfSec3Xs[0], text: '3001234568AMP230304114' }, { x: pdfSec3Xs[4], text: '001' }, { x: pdfSec3Xs[11], text: '01739' }] },
+        { y: 430, cells: [{ x: pdfSec3Xs[0], text: 'RUA DOIS, 20' }, { x: pdfSec3Xs[11], text: 'desligado' }] },
+        { y: 415, cells: [{ x: pdfSec3Xs[0], text: '0' }, { x: pdfSec3Xs[1], text: '0' }, { x: pdfSec3Xs[11], text: 'Impedimento de Leitura' }] },
+        // Cliente 3: Medidor deslocado para sub-coluna vizinha (keyCol + 1)
+        { y: 395, cells: [{ x: pdfSec3Xs[0], text: '3001234569' }, { x: pdfSec3Xs[1] + 22, text: 'API222044100' }, { x: pdfSec3Xs[4], text: '001' }, { x: pdfSec3Xs[11], text: '08124' }] },
+        { y: 380, cells: [{ x: pdfSec3Xs[0], text: 'RUA TRES, 30' }, { x: pdfSec3Xs[11], text: 'desligado' }] },
+        { y: 365, cells: [{ x: pdfSec3Xs[0], text: '0' }, { x: pdfSec3Xs[1], text: '0' }, { x: pdfSec3Xs[11], text: 'Impedimento de Leitura' }] },
+        // Cliente 4: Medidor com espaço entre prefixo e dígitos ("ABG 069134907") e Observação numérica 7133
+        { y: 345, cells: [{ x: pdfSec3Xs[0], text: '3001234570' }, { x: pdfSec3Xs[1], text: 'ABG 069134907' }, { x: pdfSec3Xs[4], text: '001' }, { x: pdfSec3Xs[11], text: '07136' }] },
+        { y: 330, cells: [{ x: pdfSec3Xs[0], text: 'RUA QUATRO, 40' }, { x: pdfSec3Xs[11], text: '7133' }] },
+        { y: 315, cells: [{ x: pdfSec3Xs[0], text: '0' }, { x: pdfSec3Xs[1], text: '0' }, { x: pdfSec3Xs[11], text: 'Leitura Confirmada e Acertada' }] },
+      ],
+    ],
+    { pageWidth: 842, pageHeight: 595 },
+  );
+  const consRecoverMetersRes = await processCemigWorkbook(equivExcelBuf, null, {
+    consistenciaBuffer: consRecoverMetersPdfBuf,
+    consistenciaFileName: 'Consistencia_RecuperarMedidores.pdf',
+  });
+  const consRecoverMetersOutWb = new ExcelJS.Workbook();
+  await consRecoverMetersOutWb.xlsx.load(new Uint8Array(consRecoverMetersRes.outputBuffer).buffer);
+  const consRecoverMetersFiltros = consRecoverMetersOutWb.getWorksheet('Filtros')!;
+  const consRecoverMetersDE: Array<[unknown, unknown]> = [];
+  for (let r = 1; r <= 25; r++) {
+    const dv = consRecoverMetersFiltros.getCell(`D${r}`).value;
+    const ev = consRecoverMetersFiltros.getCell(`E${r}`).value;
+    if (dv !== null || ev !== null) consRecoverMetersDE.push([dv, ev]);
+  }
+  assert.deepEqual(consRecoverMetersDE, [
+    ['Medidor', 'Motivo'],
+    [null, '02269'],
+    ['Cons. Médio', 'desligado'],
+    ['AMP230304116', 'Impedimento de Leitura'],
+    [null, '01739'],
+    ['4', 'desligado'],
+    ['AMP230304114', 'Impedimento de Leitura'],
+    [null, '08124'],
+    ['0', 'desligado'],
+    ['API222044100', 'Impedimento de Leitura'],
+    [null, '07136'],
+    ['0', '7133'],
+    ['ABG069134907', 'Leitura Confirmada e Acertada'],
+    ['0', null],
+  ]);
+
+  // 15.2t RelatorioFotosExecutadas (10 colunas, banners CEMIG/Pág./Contrato, cabeçalhos repetidos,
+  // Medidores repetidos e Medidor colado à Instalação): PDF e Excel devem gerar Filtros!J:K idênticos com "OK"
+  const fotos10Xs = [20, 95, 175, 215, 248, 415, 480, 540, 625, 735];
+  const fotos10Hdr = [
+    'Instalação',
+    'Medidor',
+    'Reg.',
+    'OC',
+    'Endereço',
+    'Data',
+    'Hora',
+    'Leitura Executada',
+    'Coordenadas',
+    'Motivo',
+  ];
+  const fotos10Rows1 = [
+    ['3001000001', 'ART230412637', '001', '00', 'RUA DAS FLORES, 10', '10/11/2026', '08:10:00 AM', '12345', '-19.91, -43.93', 'Leitura Foto'],
+    ['3001000001', 'ART230412637', '002', '00', 'RUA DAS FLORES, 10', '10/11/2026', '08:11:00 AM', '00456', '-19.91, -43.93', 'Leitura Foto'],
+    ['3001000002', 'ARL260107572', '001', '00', 'AV BRASIL, 200', '10/11/2026', '08:15:00 AM', '54321', '-19.92, -43.94', 'Confirmada'],
+  ];
+  const fotos10Rows2 = [
+    ['3001000002', 'ARL260107572', '002', '00', 'AV BRASIL, 200', '10/11/2026', '08:16:00 AM', '00789', '-19.92, -43.94', 'Confirmada'],
+    ['3001000003', 'ARL229115006', '001', '00', 'RUA SETE, 77', '10/11/2026', '08:20:00 AM', '09876', '-19.93, -43.95', 'Impedimento'],
+    ['3001000004 ART222714808', '', '001', '00', 'RUA OITO, 88', '10/11/2026', '08:25:00 AM', '01111', '-19.94, -43.96', 'Sem Acesso'],
+  ];
+
+  const fotos10PdfBuf = await buildPdfTableBuffer(
+    [
+      [
+        { y: 575, cells: [{ x: fotos10Xs[0], text: 'CEMIG Distribuição S.A.' }, { x: fotos10Xs[2], text: 'Contrato: 4500999' }, { x: fotos10Xs[5], text: 'Medidor: Todos' }, { x: fotos10Xs[9], text: 'Pág. 1/2' }] },
+        { y: 550, cells: fotos10Hdr.map((text, idx) => ({ x: fotos10Xs[idx], text })) },
+        ...fotos10Rows1.map((row, idx) => ({
+          y: 525 - idx * 25,
+          cells: row.map((text, cIdx) => ({ x: fotos10Xs[cIdx], text })).filter((c) => c.text !== ''),
+        })),
+      ],
+      [
+        { y: 575, cells: [{ x: fotos10Xs[0], text: 'CEMIG Distribuição S.A.' }, { x: fotos10Xs[2], text: 'Unidade de Leitura: 3102' }, { x: fotos10Xs[9], text: 'Pág. 2/2' }] },
+        { y: 550, cells: fotos10Hdr.map((text, idx) => ({ x: fotos10Xs[idx], text })) },
+        ...fotos10Rows2.map((row, idx) => ({
+          y: 525 - idx * 25,
+          cells: row.map((text, cIdx) => ({ x: fotos10Xs[cIdx], text })).filter((c) => c.text !== ''),
+        })),
+      ],
+    ],
+    { pageWidth: 842, pageHeight: 595 },
+  );
+
+  const fotos10Wb = new ExcelJS.Workbook();
+  const fotos10Ws = fotos10Wb.addWorksheet('RelatorioFotosExecutadas');
+  [
+    ['CEMIG Distribuição S.A.', '', 'Contrato: 4500999', '', '', 'Medidor: Todos', '', '', '', 'Pág. 1/2'],
+    fotos10Hdr,
+    ...fotos10Rows1,
+    ['CEMIG Distribuição S.A.', '', 'Unidade de Leitura: 3102', '', '', '', '', '', '', 'Pág. 2/2'],
+    fotos10Hdr,
+    ...fotos10Rows2.map((r) =>
+      r[0].includes('ART222714808') ? ['3001000004', 'ART222714808', ...r.slice(2)] : r,
+    ),
+  ].forEach((rVals, rIdx) => {
+    const rowObj = fotos10Ws.getRow(rIdx + 1);
+    rVals.forEach((v, cIdx) => {
+      const cell = rowObj.getCell(cIdx + 1);
+      cell.value = v;
+      cell.numFmt = '@';
+    });
+  });
+  const fotos10XlsxBuf = Buffer.from(await fotos10Wb.xlsx.writeBuffer());
+
+  const fotos10PdfRes = await processCemigWorkbook(equivExcelBuf, null, {
+    fotosBuffer: fotos10PdfBuf,
+    fotosFileName: 'RelatorioFotosExecutadas.pdf',
+  });
+  const fotos10XlsxRes = await processCemigWorkbook(equivExcelBuf, null, {
+    fotosBuffer: fotos10XlsxBuf,
+    fotosFileName: 'RelatorioFotosExecutadas.xlsx',
+  });
+
+  const readFiltrosJK = async (buf: Buffer) => {
+    const wb = new ExcelJS.Workbook();
+    await wb.xlsx.load(new Uint8Array(buf).buffer);
+    const ws = wb.getWorksheet('Filtros')!;
+    const out: Array<[unknown, unknown]> = [];
+    for (let r = 1; r <= 15; r++) {
+      const jv = ws.getCell(`J${r}`).value;
+      const kv = ws.getCell(`K${r}`).value;
+      if (jv !== null || kv !== null) out.push([jv, kv]);
+    }
+    return out;
+  };
+
+  const fotos10PdfJK = await readFiltrosJK(fotos10PdfRes.outputBuffer);
+  const fotos10XlsxJK = await readFiltrosJK(fotos10XlsxRes.outputBuffer);
+  const expectedFotosJK: Array<[string, string]> = [
+    ['Fotos', 'Status'],
+    ['ART230412637', 'OK'],
+    ['ART230412637', 'OK'],
+    ['ARL260107572', 'OK'],
+    ['ARL260107572', 'OK'],
+    ['ARL229115006', 'OK'],
+    ['ART222714808', 'OK'],
+  ];
+  assert.deepEqual(fotos10PdfJK, expectedFotosJK, 'RelatorioFotosExecutadas.pdf deve manter apenas Medidor + OK sem deduplicar repetidos');
+  assert.deepEqual(fotos10XlsxJK, expectedFotosJK, 'RelatorioFotosExecutadas.xlsx deve gerar Filtros J/K 100% idêntico ao PDF');
+
+  // 15.3 PDF diferente do relatório "Seqüência de Leitura Executada" -> erro claro
+  const wrongPdfBuf = await buildPdfTableBuffer([
+    [{ y: 500, cells: [{ x: 40, text: 'Relatorio Financeiro Mensal' }, { x: 250, text: 'Valor Total' }] }],
+  ]);
+  await assert.rejects(
+    () => processCemigWorkbook(wrongPdfBuf, null, { matrizFileName: 'outro.pdf' }),
+    (err: unknown) =>
+      err instanceof PdfConversionError &&
+      err.message.includes("O PDF enviado não parece ser o relatório 'Seqüência de Leitura Executada' da CEMIG."),
+    'PDF sem cabeçalhos CEMIG deve retornar erro específico de relatório inválido',
+  );
+
+  // 15.4 PDF sem texto extraível (página em branco / escaneada) -> erro claro
+  const blankPdf = await PDFDocument.create();
+  blankPdf.addPage([595, 842]);
+  const blankPdfBuf = Buffer.from(await blankPdf.save());
+  await assert.rejects(
+    () => processCemigWorkbook(blankPdfBuf, null, { matrizFileName: 'escaneado.pdf' }),
+    (err: unknown) =>
+      err instanceof PdfConversionError &&
+      err.message.includes('Não foi possível extrair a tabela do PDF'),
+    'PDF vazio/escaneado deve retornar mensagem clara ao usuário',
+  );
+
+  // 15.5 PDF com 0 bytes e PDF corrompido sem assinatura %PDF- -> erro claro sem exceção não tratada
+  await assert.rejects(
+    () => processCemigWorkbook(Buffer.alloc(0), null, { matrizFileName: 'vazio.pdf' }),
+    (err: unknown) =>
+      err instanceof PdfConversionError &&
+      err.message.toLowerCase().includes('vazio'),
+    'PDF de 0 bytes deve lançar PdfConversionError claro',
+  );
+  await assert.rejects(
+    () => processCemigWorkbook(Buffer.from('NOT-A-VALID-PDF-FILE'), null, { matrizFileName: 'corrompido.pdf' }),
+    (err: unknown) =>
+      err instanceof PdfConversionError &&
+      err.message.includes('%PDF-'),
+    'PDF corrompido sem header %PDF- deve lançar PdfConversionError claro',
+  );
+
+  console.log('✅ Teste 15 (Importação PDF Matriz + Consistencia/Nosb/Fotos VBA + Multi-página + Paridade + Validação de erros) passou!');
 }
 
 runTests().catch((err) => {

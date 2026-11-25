@@ -1,6 +1,15 @@
 import ExcelJS from 'exceljs';
 import * as XLSX from 'xlsx';
+import {
+  extractAuxPdfRawGrid,
+  extractMatrizPdfTo010Grid,
+  isPdfBuffer,
+  PdfConversionError,
+  type AuxPdfKind,
+} from './pdfExtractor.ts';
 import { fillRGeralTemplateOOXML } from './rGeralTemplateFiller.ts';
+
+export { PdfConversionError };
 
 export const DEFAULT_ALLOWED_LEITURISTAS: readonly string[] = [
   'Leiturista: 4MW',
@@ -77,9 +86,13 @@ export function classifyTipoFromRzUlLv(rzUlLv: string): string {
 export interface ProcessOptions {
   allowedLeituristas?: string[];
   populatePlanilha3FromStage2?: boolean;
+  matrizFileName?: string | null;
   consistenciaBuffer?: Buffer | null;
+  consistenciaFileName?: string | null;
   nosbBuffer?: Buffer | null;
+  nosbFileName?: string | null;
   fotosBuffer?: Buffer | null;
+  fotosFileName?: string | null;
   modeloRGeralBuffer?: Buffer | null;
   modeloRGeralFileName?: string | null;
 }
@@ -842,39 +855,1599 @@ function isAuxHeaderRow(colA: string, colB: string): boolean {
   return false;
 }
 
-function readAuxPairColumns(
-  buffer: Buffer,
-  auxName: string,
+function cleanAuxString(raw: string): string {
+  return String(raw ?? '')
+    .replace(/[\u200B-\u200D\uFEFF\u00AD\r\n\t]+/g, ' ')
+    .replace(/\u00A0/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function cleanNosbGrid(
+  rawGrid: Grid,
+  fromPdf: boolean,
 ): { colBHeader: string | null; rows: Array<[string, string]> } {
-  const { grid } = readWorkbookSheetAsGrid(buffer, undefined, true);
-  const nonEmptyRows = grid.filter(
-    (r) => (r[0] ?? '').trim() !== '' || (r[1] ?? '').trim() !== '',
-  );
-  if (nonEmptyRows.length === 0) {
-    return { colBHeader: null, rows: [] };
+  const cleanedGrid = rawGrid.map((r) => r.map((c) => cleanAuxString(c)));
+  const maxCols = cleanedGrid.reduce((m, r) => Math.max(m, r.length), 0);
+
+  let hdrRow = -1;
+  let keyCol = 0;
+  let valCol = 1;
+  let colBHeader: string | null = null;
+
+  for (let r = 0; r < cleanedGrid.length; r++) {
+    const row = cleanedGrid[r];
+    for (let c = 0; c < row.length; c++) {
+      const nc = normalizeText(row[c]);
+      if ((nc === 'medidor' || nc.startsWith('medidor')) && !/\d/.test(row[c])) {
+        // Encontrar coluna de código/simulação na mesma linha
+        let matchedVal = -1;
+        const valKeywords = [
+          'cod. ocor',
+          'cod ocor',
+          'ocor',
+          'simulacao',
+          'nosb',
+          'imp',
+          'valor',
+          'resultado',
+          'status',
+          'descricao',
+        ];
+        for (let c2 = 0; c2 < row.length; c2++) {
+          if (c2 === c) continue;
+          const nv = normalizeText(row[c2]);
+          if (nv && valKeywords.some((kw) => nv.includes(kw))) {
+            matchedVal = c2;
+            break;
+          }
+        }
+        if (matchedVal < 0) {
+          for (let c2 = c + 1; c2 < row.length; c2++) {
+            if (row[c2] !== '') {
+              matchedVal = c2;
+              break;
+            }
+          }
+        }
+        if (matchedVal < 0 && maxCols >= 9 && c === 1) {
+          matchedVal = 8;
+        }
+        if (matchedVal >= 0) {
+          hdrRow = r;
+          keyCol = c;
+          valCol = matchedVal;
+          colBHeader = row[matchedVal] || 'Cod. Ocor. Imp.';
+          break;
+        }
+      }
+    }
+    if (hdrRow >= 0) break;
   }
 
-  const firstA = (nonEmptyRows[0][0] ?? '').trim();
-  const firstB = (nonEmptyRows[0][1] ?? '').trim();
-  const hasHeader = isAuxHeaderRow(firstA, firstB);
+  let startIdx = 0;
+  if (hdrRow >= 0) {
+    startIdx = hdrRow + 1;
+  } else {
+    if (maxCols >= 9) {
+      keyCol = 1;
+      valCol = 8;
+    }
+    const firstNonEmptyIdx = cleanedGrid.findIndex(
+      (r) => (r[keyCol] ?? '') !== '' || (r[valCol] ?? '') !== '',
+    );
+    if (firstNonEmptyIdx >= 0) {
+      const fA = cleanedGrid[firstNonEmptyIdx][keyCol] ?? '';
+      const fB = cleanedGrid[firstNonEmptyIdx][valCol] ?? '';
+      if (isAuxHeaderRow(fA, fB)) {
+        startIdx = firstNonEmptyIdx + 1;
+        colBHeader = fB || 'Cod. Ocor. Imp.';
+      } else {
+        startIdx = firstNonEmptyIdx;
+        colBHeader = 'Valor';
+      }
+    } else {
+      colBHeader = 'Cod. Ocor. Imp.';
+    }
+  }
 
-  const startIdx = hasHeader ? 1 : 0;
-  const colBHeader = hasHeader ? firstB || 'Valor' : 'Valor';
+  const isWide = maxCols >= 9 && keyCol === 1 && valCol >= 6;
+  const seen = new Set<string>();
   const rows: Array<[string, string]> = [];
-  for (let i = startIdx; i < nonEmptyRows.length; i++) {
-    const a = (nonEmptyRows[i][0] ?? '').trim();
-    const b = (nonEmptyRows[i][1] ?? '').trim();
-    if (a !== '' || b !== '') {
+
+  for (let i = startIdx; i < cleanedGrid.length; i++) {
+    const row = cleanedGrid[i];
+    if (isPageNoiseRow(row)) continue;
+    const a = cleanAuxString(row[keyCol] ?? '');
+    const bRaw = isWide
+      ? row[valCol] ?? ''
+      : row[valCol] ?? row.slice(keyCol + 1).find((x) => x !== '') ?? '';
+    const b = cleanAuxString(bRaw);
+
+    if (a === '' && b === '') continue;
+    if (normalizeText(a) === 'medidor') continue;
+    // Regra Nosb: remover linhas em branco e linhas com coluna A vazia (ignorar código solto em B)
+    if (a === '') continue;
+
+    const dedupKey = `${a}\u0001${b}`;
+    if (!seen.has(dedupKey)) {
+      seen.add(dedupKey);
       rows.push([a, b]);
     }
   }
+
+  if (fromPdf && rows.length === 0) {
+    throw new PdfConversionError('Tabela não encontrada no PDF. Verifique o arquivo.');
+  }
+
   console.log(
-    `[DIAG] Planilha auxiliar ${auxName}: ${rows.length} linhas carregadas (cabeçalho=${hasHeader ? 'sim' : 'não'})`,
+    `[NOSB] Linhas lidas: ${rawGrid.length}. Linhas após limpeza e deduplicação: ${rows.length}. Colunas: [Medidor, Cod. Ocor. Imp.]`,
+  );
+  console.log(
+    `[DIAG] Planilha auxiliar Nosb: ${rows.length} linhas carregadas (cabeçalho=${hdrRow >= 0 || colBHeader !== 'Valor' ? 'sim' : 'não'})`,
+  );
+  return { colBHeader: colBHeader || 'Cod. Ocor. Imp.', rows };
+}
+
+const NON_METER_3LETTER_PREFIXES = new Set([
+  'RUA', 'AVE', 'CEP', 'CPF', 'TEL', 'FAX', 'DOC', 'PAG', 'LOT', 'EST', 'ROD', 'FAZ',
+  'TRA', 'PCA', 'MOD', 'CON', 'OBS', 'MOT', 'DIF', 'END', 'INS',
+]);
+
+function isRealMeterId(val: string): boolean {
+  const t = cleanAuxString(val);
+  return /^[a-zA-Z]{2,}[a-zA-Z0-9_-]*\d{3,}/.test(t);
+}
+
+function normalizeConsistenciaMedidorCell(val: string): string {
+  const t = cleanAuxString(val);
+  if (!t) return '';
+  // Padrão CEMIG: 3 letras iniciais + dígitos juntos (ex.: ARI172007154).
+  // Remove colunas vizinhas coladas pelo PDF antes (com ou sem espaço) ou depois (ex.: "1001 GPC262103413", "3001234567AMP230304116", "ARS247007169 01 03").
+  const attachedMatch = t.match(/^(?:\d[\d.\-\/]*\s*)?([A-Za-z]{2,4}\d{5,12})(?:\s+.*)?$/);
+  if (attachedMatch) {
+    const code = attachedMatch[1];
+    const p3 = code.slice(0, 3).toUpperCase();
+    if (!NON_METER_3LETTER_PREFIXES.has(p3) && !/^(cx|ap|cs)\d/i.test(code)) {
+      return code;
+    }
+  }
+  // Se o PDF separou as 3 letras dos 6-12 dígitos (ex.: "ARI 172007154" ou "ARI 172007154 01 03"), unir.
+  const splitMatch = t.match(/^(?:\d[\d.\-\/]*\s+)*([A-Za-z]{3})\s+(\d{6,12})(?:\s+.*)?$/);
+  if (splitMatch) {
+    const prefixUpper = splitMatch[1].toUpperCase();
+    if (!NON_METER_3LETTER_PREFIXES.has(prefixUpper)) {
+      return `${splitMatch[1]}${splitMatch[2]}`;
+    }
+  }
+  return t;
+}
+
+function splitConsistenciaGluedCell(raw: string): { meter: string; trailingMotivo: string } | null {
+  const t = cleanAuxString(raw);
+  if (!t) return null;
+  const mAttached = t.match(/^(?:\d[\d.\-\/]*\s*)?([A-Za-z]{2,4}\d{5,12})\s+(.+)$/);
+  if (mAttached) {
+    const code = mAttached[1];
+    const p3 = code.slice(0, 3).toUpperCase();
+    if (!NON_METER_3LETTER_PREFIXES.has(p3) && !/^(cx|ap|cs)\d/i.test(code)) {
+      return { meter: code, trailingMotivo: mAttached[2].trim() };
+    }
+  }
+  const mSplit = t.match(/^(?:\d[\d.\-\/]*\s+)*([A-Za-z]{3})\s+(\d{6,12})\s+(.+)$/);
+  if (mSplit) {
+    const prefixUpper = mSplit[1].toUpperCase();
+    if (!NON_METER_3LETTER_PREFIXES.has(prefixUpper)) {
+      return { meter: `${mSplit[1]}${mSplit[2]}`, trailingMotivo: mSplit[3].trim() };
+    }
+  }
+  return null;
+}
+
+function normalizeConsistenciaMotivoText(raw: string): string {
+  let t = cleanAuxString(raw);
+  if (!t) return '';
+  // Recompor palavra quebrada na mesma célula: "consumo m? nimo" / "consumo mí nimo" -> "consumo mínimo"
+  t = t.replace(/\b(consumo\s+)m[ií?\-\s]+n[ií]mo\b/gi, '$1mínimo');
+  t = t.replace(/\bLiga\?\?o\b/g, 'Ligação').replace(/\bliga\?\?o\b/g, 'ligação');
+  return t;
+}
+
+function looksLikeConsistenciaAddress(val: string): boolean {
+  const norm = normalizeText(val);
+  if (!norm) return false;
+  return /^(rua|av\.?|avenida|travessa|alameda|praca|estrada|rodovia|fazenda|sitio|loteamento|condominio)\b/.test(
+    norm,
+  );
+}
+
+function isMedidorHeaderCell(normCell: string, rawCell: string): boolean {
+  if (!normCell || /\d/.test(rawCell)) return false;
+  return (
+    normCell === 'medidor' ||
+    normCell.startsWith('medidor') ||
+    /\binstalac[ao]+\s+medidor\b/.test(normCell)
+  );
+}
+
+function applyConsistenciaVbaColDeletes(grid: Grid): Grid {
+  return grid.map((r) => {
+    const row = [...r];
+    // 1. Apaga Coluna A (0)
+    row.splice(0, 1);
+    // 2. Apaga Colunas B:J (índices 1..9 -> 9 colunas)
+    row.splice(1, 9);
+    // 3. Apaga Colunas C:E e eventuais colunas excedentes à direita (deixando exatamente [B, L])
+    row.splice(2);
+    return row;
+  });
+}
+
+function cleanConsistenciaGrid(
+  rawGrid: Grid,
+  fromPdf: boolean,
+): { colAHeader: string; colBHeader: string | null; rows: Array<[string, string]> } {
+  let workingGrid: Grid = rawGrid.map((r) => r.map((c) => cleanAuxString(c)));
+  const rawMaxCols = workingGrid.reduce((m, r) => Math.max(m, r.length), 0);
+
+  console.log(`[CONSISTENCIA] Linhas lidas: ${rawGrid.length}.`);
+  const beforeSample = workingGrid
+    .filter((r) => r.some((c) => c !== ''))
+    .slice(0, 8)
+    .map((r) => r.filter((c) => c !== ''));
+  console.log(`[CONSISTENCIA] Antes da limpeza (amostra): ${JSON.stringify(beforeSample)}`);
+
+  const hasConsistenciaSignalIn1Col = workingGrid.some((r) =>
+    /\bmedidor\b|[A-Za-z]{3}\s*\d{6,12}/i.test(r.join(' ')),
+  );
+  if (fromPdf && (rawGrid.length === 0 || (rawMaxCols < 2 && !hasConsistenciaSignalIn1Col))) {
+    throw new PdfConversionError('A tabela do PDF não pôde ser lida corretamente.');
+  }
+
+  // Se o PDF colocou "Medidor Motivo" ou "AMP255451778 Possibilidade..." em 1 coluna, separar antes da detecção de colunas
+  if (fromPdf && workingGrid.every((r) => r.filter((c) => c !== '').length <= 1)) {
+    workingGrid = workingGrid.map((r) => {
+      const only = r.find((c) => c !== '') ?? '';
+      if (!only) return ['', ''];
+      if (/^medidor\s+(motivo|observac)/i.test(normalizeText(only))) {
+        const rest = only.replace(/^medidor\s+/i, '').trim();
+        return ['Medidor', rest || 'Motivo'];
+      }
+      const glued = splitConsistenciaGluedCell(only);
+      if (glued) {
+        return [
+          glued.meter,
+          /[a-zA-Z]{2,}/.test(glued.trailingMotivo) ? glued.trailingMotivo : '',
+        ];
+      }
+      if (/^\d{4,6}$/.test(only) || (/^[a-zA-Z]/.test(only) && !/^[A-Za-z]{3}\d{6,12}$/.test(only) && !/^cons\.?\s*m[eé]dio$/i.test(normalizeText(only)) && !/^medidor$/i.test(normalizeText(only)))) {
+        // Texto ou código de 4-5 dígitos solto na 1ª coluna -> pertence à coluna Motivo (E), exceto palavras-chave de A
+        if (/^(?:l\.?\s*min|l\.?\s*max|observac|pag\.?)/i.test(normalizeText(only))) {
+          return ['', only];
+        }
+        return ['', only];
+      }
+      return [only, ''];
+    });
+  }
+
+  const isMedidorText = (normCell: string, rawCell: string): boolean => {
+    if (!normCell || /\d/.test(rawCell)) return false;
+    return (
+      normCell === 'medidor' ||
+      normCell.startsWith('medidor') ||
+      /\binstalac[ao]+\s+medidor\b/.test(normCell)
+    );
+  };
+
+  const isConsMedioText = (normCell: string, rawCell: string): boolean => {
+    if (!normCell || /\d/.test(rawCell)) return false;
+    return (
+      normCell === 'cons. medio' ||
+      normCell === 'cons medio' ||
+      normCell.startsWith('cons. medio') ||
+      normCell.startsWith('cons medio') ||
+      normCell === 'consumo medio'
+    );
+  };
+
+  // Se for Excel bruto no layout de 15+ colunas do VBA (A..O) com "Medidor" em B e coluna L compatível com L. Min/Observação/Motivo,
+  // aplicar as exclusões exatas do VBA (Columns("A").Delete; Columns("B:J").Delete; Columns("C:E").Delete).
+  if (!fromPdf && rawMaxCols >= 13) {
+    const headerScan = workingGrid.slice(0, 60);
+    const hasMedidorColB = headerScan.some((r) =>
+      isMedidorText(normalizeText(r[1] ?? ''), r[1] ?? ''),
+    );
+    const colLHeaderNorm = headerScan.map((r) => normalizeText(r[11] ?? '')).join(' ');
+    const colLIsNonMotivo = /\bcte\b|\bt\.?\s*reg\b|\bdata\b|\bhora\b|\bl\.?\s*max\b/.test(
+      colLHeaderNorm,
+    );
+    const otherColHasMotivo = headerScan.some((r) =>
+      r.some((cell, idx) => idx >= 2 && idx !== 11 && /\b(motivo|observac|l\.?\s*min)\b/.test(normalizeText(cell))),
+    );
+    if (hasMedidorColB && !colLIsNonMotivo && !otherColHasMotivo) {
+      workingGrid = applyConsistenciaVbaColDeletes(workingGrid);
+    }
+  }
+
+  const maxCols = workingGrid.reduce((m, r) => Math.max(m, r.length), 0);
+
+  const nonMotivoHeaderRe =
+    /^(cte|t\.?\s*reg|reg|tipo|c|oc|data|hora|leit\.?\s*ant\.?|leit\.?\s*exec\.?|consumo|l\.?\s*min(imo)?|l\.?\s*max(imo)?|l\.?\s*mi|nimo|unidade|instalac[ao]+|consumidora|cliente|endereco|a exec\.?|exec\.?|imp\.?|apres\.?)$/;
+
+  const exactMotivoHeaders = new Set([
+    'motivo',
+    'observacao',
+    'consistencia',
+    'retorno consistencia',
+  ]);
+
+  const partialMotivoKeywords = [
+    'motivo',
+    'observac',
+    'consistenc',
+    'retorno',
+    'descricao',
+    'situacao',
+    'ocorrencia',
+  ];
+
+  const isStrictMeterCode = (val: string): boolean =>
+    /^[A-Za-z]{2,4}\d{5,12}$/.test(val) || (!/\s/.test(val) && isRealMeterId(val));
+
+  const extractMeterFromCell = (raw: string): string | null => {
+    const c = cleanAuxString(raw);
+    if (!c || looksLikeConsistenciaAddress(c)) return null;
+    const normC = normalizeText(c);
+    if (/^(cx|ap|cs)\b/i.test(c) || /\bpag\.?\b|\bpagina\b/i.test(normC)) return null;
+    const glued = splitConsistenciaGluedCell(c);
+    if (glued && isStrictMeterCode(glued.meter)) return glued.meter;
+    const normM = normalizeConsistenciaMedidorCell(c);
+    if (isStrictMeterCode(normM)) return normM;
+    return null;
+  };
+
+  // Passo 1: Localizar a linha e coluna de "Medidor" (preferindo a primeira linha de cabeçalho que tem medidores nessa coluna ou nas vizinhas)
+  let hdrRow = -1;
+  let keyCol = 0;
+
+  const findMedidorColCandidates = (): Array<{ r: number; c: number; score: number }> => {
+    const out: Array<{ r: number; c: number; score: number }> = [];
+    const scanLimit = Math.min(workingGrid.length, 45);
+    for (let r = 0; r < scanLimit; r++) {
+      const row = workingGrid[r];
+      for (let c = 0; c < row.length; c++) {
+        const nc = normalizeText(row[c]);
+        if (!isMedidorText(nc, row[c])) continue;
+        let meterHits = 0;
+        let neighborHits = 0;
+        for (let rr = r + 1; rr < Math.min(workingGrid.length, r + 60); rr++) {
+          if (extractMeterFromCell(workingGrid[rr]?.[c] ?? '') !== null) {
+            meterHits++;
+          } else if (
+            (c > 0 && extractMeterFromCell(workingGrid[rr]?.[c - 1] ?? '') !== null) ||
+            extractMeterFromCell(workingGrid[rr]?.[c + 1] ?? '') !== null
+          ) {
+            neighborHits++;
+          }
+        }
+        const score =
+          (meterHits > 0 ? 1000 : neighborHits > 0 ? 500 : 0) +
+          (nc === 'medidor' ? 50 : 10) +
+          Math.min(meterHits, 20) * 10 +
+          Math.min(neighborHits, 20) * 4 -
+          r * 2;
+        out.push({ r, c, score });
+      }
+    }
+    return out;
+  };
+
+  const medidorCandidates = findMedidorColCandidates();
+  if (medidorCandidates.length > 0) {
+    medidorCandidates.sort((a, b) => b.score - a.score);
+    hdrRow = medidorCandidates[0].r;
+    keyCol = medidorCandidates[0].c;
+  }
+
+  // Fallback caso não exista "Medidor", buscar "Cons. Médio"
+  if (hdrRow < 0) {
+    for (let r = 0; r < workingGrid.length; r++) {
+      const row = workingGrid[r];
+      for (let c = 0; c < row.length; c++) {
+        const nc = normalizeText(row[c]);
+        if (!isConsMedioText(nc, row[c])) continue;
+        hdrRow = r;
+        keyCol = c;
+        break;
+      }
+      if (hdrRow >= 0) break;
+    }
+  }
+
+  const foundMedidorOrConsHeader = hdrRow >= 0;
+
+  // Último fallback de keyCol por conteúdo de medidores (ex.: arquivo sem linha de cabeçalho)
+  if (hdrRow < 0 && maxCols >= 2) {
+    let bestC = 0;
+    let bestHits = 0;
+    for (let c = 0; c < maxCols; c++) {
+      let hits = 0;
+      for (let r = 0; r < Math.min(workingGrid.length, 80); r++) {
+        if (extractMeterFromCell(workingGrid[r]?.[c] ?? '') !== null) hits++;
+      }
+      if (hits > bestHits) {
+        bestHits = hits;
+        bestC = c;
+      }
+    }
+    if (bestHits > 0) keyCol = bestC;
+  }
+
+  // Selecionar semanticamente a coluna de Motivo / Observação (valCol > keyCol), nunca CTE / Data / CX / Endereço
+  const selectValCol = (refHdrRow: number, refKeyCol: number): { col: number; headerText: string } => {
+    if (maxCols <= 2) {
+      const col = refKeyCol === 0 ? 1 : 0;
+      const h = refHdrRow >= 0 ? workingGrid[refHdrRow]?.[col] ?? '' : '';
+      return { col, headerText: h };
+    }
+
+    const hStart = refHdrRow >= 0 ? Math.max(0, refHdrRow - 4) : 0;
+    const hEnd = refHdrRow >= 0 ? Math.min(workingGrid.length - 1, refHdrRow + 4) : Math.min(workingGrid.length - 1, 10);
+    const dataStart = refHdrRow >= 0 ? refHdrRow + 1 : 0;
+    const dataEnd = Math.min(workingGrid.length, dataStart + 100);
+
+    let bestCol = Math.min(refKeyCol + 1, maxCols - 1);
+    let bestScore = -Infinity;
+    let bestHeaderText = '';
+
+    for (let c = refKeyCol + 1; c < maxCols; c++) {
+      let score = 0;
+      let colHeaderCandidate = '';
+      let isExplicitlyPenalizedHeader = false;
+
+      for (let r = hStart; r <= hEnd; r++) {
+        const rawCell = workingGrid[r]?.[c] ?? '';
+        const nc = normalizeText(rawCell);
+        if (!nc || /\d/.test(rawCell)) continue;
+        if (
+          nonMotivoHeaderRe.test(nc) ||
+          (/\bl\.?\s*(max(imo)?|ant\.?|atual)\b/.test(nc) && !nc.includes('motivo') && !nc.includes('observac'))
+        ) {
+          score -= 120;
+          isExplicitlyPenalizedHeader = true;
+        } else if (exactMotivoHeaders.has(nc)) {
+          score += 120;
+          if (!colHeaderCandidate || nc === 'motivo' || nc === 'retorno consistencia') {
+            colHeaderCandidate = rawCell;
+          }
+        } else if (partialMotivoKeywords.some((kw) => nc.includes(kw))) {
+          score += 60;
+          if (!colHeaderCandidate) colHeaderCandidate = rawCell;
+        }
+      }
+
+      for (let r = dataStart; r < dataEnd; r++) {
+        const rawCell = workingGrid[r]?.[c] ?? '';
+        if (!rawCell) continue;
+        const nc = normalizeText(rawCell);
+        if (
+          nc.includes('leitura confirmada') ||
+          nc.includes('impedimento de leitura') ||
+          nc.includes('possibilidade de erro') ||
+          nc.includes('confirmada e acertada') ||
+          nc.includes('campo ()') ||
+          nc === 'desligado' ||
+          nc.startsWith('cons-') ||
+          nc === 'faturada'
+        ) {
+          score += 22;
+        } else if (/^\d{4,6}$/.test(rawCell)) {
+          score += 6;
+        } else if (
+          /^(cx|ap|cs)\b/i.test(rawCell) ||
+          /^\d{1,2}\/\d{2,4}$/.test(rawCell) ||
+          looksLikeConsistenciaAddress(rawCell) ||
+          rawCell === '001'
+        ) {
+          score -= 18;
+        } else if (/[a-zA-Z]{4,}/.test(rawCell) && !isExplicitlyPenalizedHeader) {
+          score += 4;
+        }
+      }
+
+      if (score > bestScore) {
+        bestScore = score;
+        bestCol = c;
+        bestHeaderText = colHeaderCandidate || (refHdrRow >= 0 ? workingGrid[refHdrRow]?.[c] ?? '' : '');
+      }
+    }
+
+    return { col: bestCol, headerText: bestHeaderText };
+  };
+
+  let valCol = 1;
+  let rawColBHeader = '';
+
+  if (hdrRow >= 0) {
+    const selected = selectValCol(hdrRow, keyCol);
+    valCol = selected.col;
+    rawColBHeader = selected.headerText;
+    console.log(`[CONSISTENCIA] Cabeçalho encontrado na linha: ${hdrRow + 1}.`);
+  } else {
+    const firstNonEmptyIdx = workingGrid.findIndex(
+      (r) => (r[keyCol] ?? '') !== '' || r.some((cell, idx) => idx > keyCol && cell !== ''),
+    );
+    if (firstNonEmptyIdx >= 0) {
+      const selected = selectValCol(firstNonEmptyIdx, keyCol);
+      valCol = selected.col;
+      const fA = workingGrid[firstNonEmptyIdx][keyCol] ?? '';
+      const fB = workingGrid[firstNonEmptyIdx][valCol] ?? '';
+      if (isAuxHeaderRow(fA, fB)) {
+        hdrRow = firstNonEmptyIdx;
+        rawColBHeader = fB;
+      }
+    }
+    console.log(
+      `[CONSISTENCIA] Cabeçalho encontrado na linha: ${hdrRow >= 0 ? hdrRow + 1 : 1}.`,
+    );
+  }
+
+  const isHeaderOrFragmentB = (nb: string): boolean =>
+    nb === 'l. min' ||
+    nb === 'l min' ||
+    nb === 'l. max' ||
+    nb === 'l max' ||
+    nb === 'l. minimo' ||
+    nb === 'l minimo' ||
+    nb === 'l. maximo' ||
+    nb === 'l maximo' ||
+    nb === 'l. mi' ||
+    nb === 'nimo' ||
+    nb === 'observacao' ||
+    nb === 'cte' ||
+    (/\bl\.?\s*min\b/.test(nb) && /\bl\.?\s*(max|ant|atual)\b/.test(nb)) ||
+    /^l\.?\s*min\b.*\bobservac/.test(nb) ||
+    /\bpag\.?\s*\d+|\bpagina\s+\d+|\bcontrato\b|\bunidade de leitura\b|\bmes\/ano\b/.test(nb);
+
+  // Se a planilha ou PDF colocou números de L. Min / fragmentos alinhados em coluna adjacente (valCol+1, valCol-1 ou valCol+2)
+  // onde valCol está vazio na maioria dessas linhas e a coluna adjacente não é L.Max/L.Ant/L.Atual/CTE, recuperar para valCol.
+  const complementCols: Array<{ col: number; strictReadingOrMotivoOnly: boolean }> = [];
+  if (maxCols > 2) {
+    const hardBlockedHdrRe =
+      /^(cte|t\.?\s*reg|reg|tipo|c|oc|ml|d|classe|fases|sit|data|hora|leit\.?\s*ant\.?|leit\.?\s*exec\.?|l\.?\s*max(imo)?|l\.?\s*ant\.?|l\.?\s*atual|unidade|instalac[ao]+|consumidora|cliente|endereco|a exec\.?|exec\.?|imp\.?|apres\.?)$/;
+    const sharedNumericHdrRe = /^(consumo|consumos|cons\.?\s*apur\.?|mes\/ano)$/;
+    const hStart = hdrRow >= 0 ? Math.max(0, hdrRow - 3) : 0;
+    const hEnd = hdrRow >= 0 ? Math.min(workingGrid.length - 1, hdrRow + 2) : 3;
+    const scanStart = hdrRow >= 0 ? hdrRow + 1 : 0;
+
+    const candidateAdjCols = [valCol + 1, valCol - 1];
+    if (fromPdf) {
+      if (valCol - 2 > keyCol) {
+        candidateAdjCols.push(valCol - 2);
+      }
+      if (valCol + 2 < maxCols) {
+        candidateAdjCols.push(valCol + 2);
+        if (valCol + 3 < maxCols) {
+          candidateAdjCols.push(valCol + 3);
+        }
+      }
+    }
+
+    let valPlus1BlockedOrUnknown = false;
+    let valPlus2BlockedOrUnknown = false;
+    let valMinus1BlockedOrUnknown = false;
+    for (const adjCol of candidateAdjCols) {
+      if (adjCol <= keyCol || adjCol >= maxCols) continue;
+      if (adjCol === valCol - 2 && valMinus1BlockedOrUnknown) continue;
+      if (adjCol === valCol + 2 && valPlus1BlockedOrUnknown) continue;
+      if (adjCol === valCol + 3 && (valPlus1BlockedOrUnknown || valPlus2BlockedOrUnknown)) continue;
+
+      let adjHasExplicitMinOrMotivoHdr = false;
+      let adjAlsoHadOtherCodeHdr = false;
+      let adjHasBlockedHdr = false;
+      let adjHasSharedNumericHdr = false;
+      let adjHasUnknownHdr = false;
+
+      for (let r = hStart; r <= hEnd; r++) {
+        const rawAdjHdr = workingGrid[r]?.[adjCol] ?? '';
+        const nh = normalizeText(rawAdjHdr);
+        if (!nh || /\d/.test(rawAdjHdr)) continue;
+        const isBannerText = /\bpag\.?\s*\d+|\bpagina\b|\bcemig\b|\bcontrato\b|\brelatorio\b|\bunidade de leitura\b|\bleiturista\b|\bsequencia\b/.test(nh);
+        if (isBannerText) continue;
+        const isStandaloneMinOrMotivo =
+          nh === 'l. min' ||
+          nh === 'l min' ||
+          nh === 'l. minimo' ||
+          nh === 'l minimo' ||
+          nh === 'l. mi' ||
+          nh === 'nimo' ||
+          exactMotivoHeaders.has(nh);
+        const isMixedLMin =
+          /\bl\.?\s*min(imo)?\b/.test(nh) &&
+          !/\bl\.?\s*(max(imo)?|ant\.?|atual)\b/.test(nh) &&
+          !nh.includes('motivo') &&
+          !nh.includes('observac');
+        if (isStandaloneMinOrMotivo) {
+          adjHasExplicitMinOrMotivoHdr = true;
+        } else if (isMixedLMin) {
+          adjHasExplicitMinOrMotivoHdr = true;
+          adjAlsoHadOtherCodeHdr = true;
+        } else if (
+          hardBlockedHdrRe.test(nh) ||
+          (/\bl\.?\s*(max(imo)?|ant\.?|atual)\b/.test(nh) && !nh.includes('motivo') && !nh.includes('observac'))
+        ) {
+          adjHasBlockedHdr = true;
+          break;
+        } else if (sharedNumericHdrRe.test(nh)) {
+          adjHasSharedNumericHdr = true;
+        } else {
+          adjHasUnknownHdr = true;
+        }
+      }
+
+      if (adjCol === valCol - 1 && (adjHasBlockedHdr || adjHasUnknownHdr)) {
+        valMinus1BlockedOrUnknown = true;
+      }
+      if (adjCol === valCol + 1 && (adjHasBlockedHdr || adjHasUnknownHdr)) {
+        valPlus1BlockedOrUnknown = true;
+      }
+      if (adjCol === valCol + 2 && (adjHasBlockedHdr || adjHasUnknownHdr)) {
+        valPlus2BlockedOrUnknown = true;
+      }
+      if (adjHasBlockedHdr || adjHasUnknownHdr) continue;
+      if (adjHasSharedNumericHdr && !adjHasExplicitMinOrMotivoHdr) continue;
+
+      let adjNonEmpty = 0;
+      let disjointCount = 0;
+      let readingOrMotivoShapeCount = 0;
+      let readingCode46Count = 0;
+      for (let r = scanStart; r < workingGrid.length; r++) {
+        const vAdj = workingGrid[r]?.[adjCol] ?? '';
+        const vCurr = workingGrid[r]?.[valCol] ?? '';
+        if (vAdj !== '') {
+          const nAdj = normalizeText(vAdj);
+          const isRepeatedHdrOrBanner =
+            /\bpag\.?\s*\d+|\bpagina\b|\bcemig\b|\bcontrato\b|\brelatorio\b|\bunidade de leitura\b|\bleiturista\b|\bsequencia\b/.test(nAdj) ||
+            isHeaderOrFragmentB(nAdj) ||
+            nAdj === 'motivo' ||
+            sharedNumericHdrRe.test(nAdj) ||
+            hardBlockedHdrRe.test(nAdj);
+          if (isRepeatedHdrOrBanner) continue;
+
+          const is46 = /^\d{4,6}$/.test(vAdj);
+          const isMotivoShape =
+            /[a-zA-Z]{3,}/.test(vAdj) &&
+            !/^(cx|ap|cs)\b/i.test(vAdj) &&
+            !looksLikeConsistenciaAddress(vAdj) &&
+            !sharedNumericHdrRe.test(nAdj) &&
+            !hardBlockedHdrRe.test(nAdj);
+
+          if ((adjHasSharedNumericHdr || adjAlsoHadOtherCodeHdr) && !is46 && !isMotivoShape) {
+            continue;
+          }
+          adjNonEmpty++;
+          if (vCurr === '') disjointCount++;
+          if (is46) {
+            readingCode46Count++;
+            readingOrMotivoShapeCount++;
+          } else if (isMotivoShape) {
+            readingOrMotivoShapeCount++;
+          }
+        }
+      }
+
+      const passesHeaderRule =
+        adjHasExplicitMinOrMotivoHdr ||
+        (fromPdf && adjCol === valCol + 1) ||
+        (adjNonEmpty > 0 && readingCode46Count / adjNonEmpty >= (adjCol >= valCol + 2 ? 0.85 : 0.7));
+
+      if (
+        passesHeaderRule &&
+        adjNonEmpty > 0 &&
+        disjointCount / adjNonEmpty >= 0.8 &&
+        readingOrMotivoShapeCount / adjNonEmpty >= 0.7
+      ) {
+        complementCols.push({
+          col: adjCol,
+          strictReadingOrMotivoOnly: adjHasSharedNumericHdr || adjAlsoHadOtherCodeHdr || adjCol >= valCol + 2,
+        });
+      }
+    }
+  }
+
+  // Se o PDF separou os contadores numéricos de Cons. Médio (0, 4, 26, 872, 1744) alinhados à direita em colunas sem cabeçalho
+  // logo à direita de keyCol (keyCol + 1 .. keyCol + 2 < valCol), recuperar para colASlice quando keyCol estiver vazio ou com Diferença/Instalação.
+  const keyComplementCols: number[] = [];
+  if (fromPdf && maxCols > 2 && keyCol + 1 < valCol) {
+    const hStart = hdrRow >= 0 ? Math.max(0, hdrRow - 2) : 0;
+    const hEnd = hdrRow >= 0 ? Math.min(workingGrid.length - 1, hdrRow + 2) : 3;
+    const maxAdjKeyCol = Math.min(valCol - 1, keyCol + 2);
+    for (let adjKeyCol = keyCol + 1; adjKeyCol <= maxAdjKeyCol; adjKeyCol++) {
+      let hasOwnHeader = false;
+      for (let r = hStart; r <= hEnd; r++) {
+        const rawH = workingGrid[r]?.[adjKeyCol] ?? '';
+        const nh = normalizeText(rawH);
+        if (
+          nh &&
+          !/\d/.test(rawH) &&
+          !isConsMedioText(nh, rawH) &&
+          !/\bpag\.?\s*\d+|\bpagina\b|\bcemig\b|\bcontrato\b|\bunidade de leitura\b|\brelatorio\b|\bleiturista\b/.test(nh)
+        ) {
+          hasOwnHeader = true;
+          break;
+        }
+      }
+      if (hasOwnHeader) break;
+      const scanStart = hdrRow >= 0 ? hdrRow + 1 : 0;
+      let nonEmptyCount = 0;
+      let smallNumCount = 0;
+      let disjointCount = 0;
+      for (let r = scanStart; r < workingGrid.length; r++) {
+        const vAdj = workingGrid[r]?.[adjKeyCol] ?? '';
+        const nhAdj = normalizeText(vAdj);
+        if (
+          vAdj === '' ||
+          isConsMedioText(nhAdj, vAdj) ||
+          /\bpag\.?\s*\d+|\bpagina\b|\bcemig\b|\bcontrato\b|\bunidade de leitura\b|\brelatorio\b|\bleiturista\b/.test(nhAdj)
+        ) {
+          continue;
+        }
+        const vKey = cleanAuxString(workingGrid[r]?.[keyCol] ?? '');
+        const vKeyNorm = normalizeConsistenciaMedidorCell(vKey);
+        nonEmptyCount++;
+        if (/^\d{1,4}$/.test(vAdj)) smallNumCount++;
+        if (
+          vKey === '' ||
+          (!/^[A-Za-z]{3}\d{6,12}$/.test(vKeyNorm) &&
+            !/^\d{1,4}$/.test(vKey) &&
+            !isConsMedioText(normalizeText(vKey), vKey))
+        ) {
+          disjointCount++;
+        }
+      }
+      if (nonEmptyCount > 0 && smallNumCount / nonEmptyCount >= 0.85 && disjointCount / nonEmptyCount >= 0.8) {
+        keyComplementCols.push(adjKeyCol);
+      }
+    }
+  }
+
+  // Construir o recorte das 2 colunas [Medidor, Motivo] a partir do cabeçalho (ou início dos dados)
+  const sliceStart = hdrRow >= 0 ? hdrRow : 0;
+  const colASlice: string[] = [];
+  const colBSlice: string[] = [];
+
+  for (let r = sliceStart; r < workingGrid.length; r++) {
+    const row = workingGrid[r];
+    const joinedRow = row.map((c) => normalizeText(c)).join(' ');
+    const keyRaw = cleanAuxString(row[keyCol] ?? '');
+    const normKeyRaw = normalizeText(keyRaw);
+    const hasRowMeter = row.some((cell) => extractMeterFromCell(cell) !== null);
+    const isBannerNoise =
+      !joinedRow.includes('medidor') &&
+      !isConsMedioText(normKeyRaw, keyRaw) &&
+      !hasRowMeter &&
+      (joinedRow.includes('cemig distribuicao') ||
+        joinedRow.includes('unidade de leitura') ||
+        joinedRow.includes('relatorio de consistencia') ||
+        /\bpag\.?\s*\d+|\bpagina\s+\d+|\bcontrato\b|^leiturista:/i.test(joinedRow) ||
+        (/\bcemig\b/i.test(joinedRow) && extractMeterFromCell(keyRaw) === null));
+    if (row.some((c) => c !== '') && isBannerNoise) continue;
+
+    // Ignorar cabeçalhos repetidos em quebras de página (1, 2 ou 3 linhas: Medidor / Observação / Cons. Médio+Motivo)
+    // ANTES de aplicar o Shift de 2 linhas em colBSlice, evitando desalinhar os registros da página seguinte.
+    if (r > sliceStart && hdrRow >= 0 && isMedidorText(normKeyRaw, keyRaw)) {
+      const next1 = r + 1 < workingGrid.length ? workingGrid[r + 1] : null;
+      const next2 = r + 2 < workingGrid.length ? workingGrid[r + 2] : null;
+      const k1 = next1 ? normalizeText(cleanAuxString(next1[keyCol] ?? '')) : '';
+      const v1 = next1 ? normalizeText(cleanAuxString(next1[valCol] ?? '')) : '';
+      const k2Raw = next2 ? cleanAuxString(next2[keyCol] ?? '') : '';
+      const k2 = next2 ? normalizeText(k2Raw) : '';
+      const v2 = next2 ? normalizeText(cleanAuxString(next2[valCol] ?? '')) : '';
+      if (next1 && (k1 === '' || k1 === 'endereco') && (v1 === 'observacao' || (v1 === '' && next2 !== null && isConsMedioText(k2, k2Raw)))) {
+        r++;
+        if (next2 && isConsMedioText(k2, k2Raw) && (v2 === 'motivo' || v2 === '' || v2 === 'observacao')) {
+          r++;
+        }
+      } else if (next1 && isConsMedioText(normalizeText(cleanAuxString(next1[keyCol] ?? '')), cleanAuxString(next1[keyCol] ?? '')) && (v1 === 'motivo' || v1 === '')) {
+        r++;
+      }
+      continue;
+    }
+
+    let rawA = keyRaw;
+    if (extractMeterFromCell(rawA) === null && hasRowMeter) {
+      for (let offset = 1; offset < maxCols; offset++) {
+        const candIndices: number[] = [];
+        if (keyCol - offset >= 0) candIndices.push(keyCol - offset);
+        if (keyCol + offset < maxCols) candIndices.push(keyCol + offset);
+        let recovered: string | null = null;
+        for (const sc of candIndices) {
+          if (sc === valCol) continue;
+          const mFound = extractMeterFromCell(row[sc] ?? '');
+          if (mFound) {
+            recovered = mFound;
+            break;
+          }
+        }
+        if (recovered) {
+          rawA = recovered;
+          break;
+        }
+      }
+    }
+    if (keyComplementCols.length > 0) {
+      for (const compKeyCol of keyComplementCols) {
+        const compA = cleanAuxString(row[compKeyCol] ?? '');
+        if (
+          /^\d{1,4}$/.test(compA) &&
+          (rawA === '' ||
+            (extractMeterFromCell(rawA) === null &&
+              !/^\d{1,4}$/.test(rawA) &&
+              !isConsMedioText(normKeyRaw, rawA)))
+        ) {
+          rawA = compA;
+          break;
+        }
+      }
+    }
+    let rawB = normalizeConsistenciaMotivoText(row[valCol] ?? '');
+    if (rawB === '' && complementCols.length > 0) {
+      for (const comp of complementCols) {
+        const cand = normalizeConsistenciaMotivoText(row[comp.col] ?? '');
+        if (cand === '') continue;
+        if (comp.strictReadingOrMotivoOnly) {
+          const candNorm = normalizeText(cand);
+          if (
+            !/^\d{4,6}$/.test(cand) &&
+            !(
+              /[a-zA-Z]{3,}/.test(cand) &&
+              !/^(cx|ap|cs)\b/i.test(cand) &&
+              !looksLikeConsistenciaAddress(cand) &&
+              !/\b(consumo|consumos|mes\/ano|l\.?\s*min|l\.?\s*max|l\.?\s*ant|l\.?\s*atual|diferenca|endereco|instalacao)\b/.test(candNorm)
+            )
+          ) {
+            continue;
+          }
+        }
+        rawB = cand;
+        break;
+      }
+    }
+
+    // Descartar eventuais endereços que tenham vazado para keyCol em PDFs mal alinhados
+    if (looksLikeConsistenciaAddress(rawA)) {
+      rawA = '';
+    }
+
+    colASlice.push(rawA);
+    colBSlice.push(rawB);
+  }
+
+
+  // Reproduzir `Range("B4").Delete Shift:=xlUp` 2x do VBA:
+  // Na planilha bruta da CEMIG (Consistencia_Exportada.xlsx), a linha 1 do cabeçalho tem "Medidor" em A e "L. Min" (ou vazio) em B,
+  // a linha 2 tem vazio em A e "Observação" (ou vazio) em B, e a linha 3 tem "Cons. Médio" em A e "Motivo" em B.
+  // Apagar as 2 primeiras células APENAS da Coluna B (Shift:=xlUp) alinha "Motivo" com "Medidor",
+  // coloca o 1º L. Min ("00048") abaixo na Col E, deixa "Cons. Médio" na Col D e alinha o Motivo com cada Medidor.
+  const isDescriptiveMotivo = (val: string): boolean =>
+    val !== '' && /[a-zA-Z]/.test(val) && !/^\d+$/.test(val);
+
+  const isValidConsistenciaColA = (val: string): boolean => {
+    if (!val) return true;
+    const norm = normalizeText(val);
+    if (!norm) return false;
+    if (
+      looksLikeConsistenciaAddress(val) ||
+      /^(cx|ap|cs)\b/i.test(val) ||
+      /^(cx|ap|cs)\d*$/i.test(norm) ||
+      /\bpag\.?\b|\bpagina\b/i.test(norm) ||
+      /^\d{1,2}\/\d{2,4}$/.test(val) ||
+      /^filtro:/i.test(norm) ||
+      /\b(contrato|unidade de leitura|mes\/ano|consumos|cons\.?\s*apur|diferenca|instalacao|l\.?\s*min|l\.?\s*max|l\.?\s*ant|l\.?\s*atual)\b/.test(norm) ||
+      /^(l\.?\s*min(imo)?|l\.?\s*max(imo)?|unidade|consumidora|cliente|cte|endereco|data|hora|observacao|relatorio|cemig)\b/.test(
+        norm,
+      )
+    ) {
+      return false;
+    }
+    if (isStrictMeterCode(val)) return true;
+    if (isConsMedioText(norm, val)) return true;
+    if (/^\d{1,4}$/.test(val)) return true;
+    return false;
+  };
+
+  const isValidConsistenciaColB = (val: string): boolean => {
+    if (!val) return true;
+    const norm = normalizeText(val);
+    if (!norm) return false;
+    if (
+      looksLikeConsistenciaAddress(val) ||
+      /^(cx|ap|cs)\b/i.test(val) ||
+      /^(cx|ap|cs)\d*$/i.test(norm) ||
+      /\bpag\.?\s*\d*|\bpagina\b/i.test(norm) ||
+      /\bcontrato\b|\bunidade de leitura\b/i.test(norm) ||
+      /^\d{1,2}\/\d{2,4}$/.test(val) ||
+      /^filtro:/i.test(norm) ||
+      isHeaderOrFragmentB(norm) ||
+      /^(l\.?\s*min(imo)?|l\.?\s*max(imo)?|l\.?\s*ant\.?|l\.?\s*atual|unidade|consumidora|cliente|medidor|motivo|consistencia|endereco|diferenca|mes\/ano|consumos|cons\.?\s*apur\.?|relatorio|cemig)$/.test(
+        norm,
+      )
+    ) {
+      return false;
+    }
+    // Códigos de leitura/ocorrência da Consistência (ex.: 00048, 08140, 7133, 20787, 00137) têm 4 a 6 dígitos
+    if (/^\d+$/.test(val)) {
+      return /^\d{4,6}$/.test(val);
+    }
+    return /[a-zA-Z]/.test(norm);
+  };
+
+  // Pré-juntar linhas extras de quebra de Motivo (ex.: "consumo m?" + "nimo" em linha com Col A vazia)
+  // ANTES de aplicar o Shift de 2 linhas em colBSlice, evitando deslocar os blocos seguintes.
+  const preMergeStart = hdrRow >= 0 ? 2 : 1;
+  for (let k = preMergeStart; k < colASlice.length; k++) {
+    const rawCurA = cleanAuxString(colASlice[k] ?? '');
+    const curA = isValidConsistenciaColA(rawCurA) ? rawCurA : '';
+    const curB = (colBSlice[k] ?? '').trim();
+    const prevB = (colBSlice[k - 1] ?? '').trim();
+    if (curA !== '' || curB === '' || prevB === '') continue;
+    const prevBNorm = normalizeText(prevB);
+    const curBNorm = normalizeText(curB);
+    if (isHeaderOrFragmentB(prevBNorm) && curBNorm !== 'nimo') continue;
+
+    let merged = false;
+    if (/^n[ií]mo\.?$/i.test(curB) && /(?:^|\s)(?:consumo\s+)?m[ií?\-]?$/i.test(prevB)) {
+      const suffixDot = curB.endsWith('.') ? '.' : '';
+      colBSlice[k - 1] = `${prevB.replace(/m[ií?\-]?$/i, 'mínimo')}${suffixDot}`;
+      merged = true;
+    } else if (
+      isDescriptiveMotivo(prevB) &&
+      prevBNorm !== 'desligado' &&
+      prevBNorm !== 'motivo' &&
+      curBNorm !== 'desligado' &&
+      !isHeaderOrFragmentB(curBNorm) &&
+      !/^\d+$/.test(curB) &&
+      !isStrictMeterCode(curB) &&
+      ((prevBNorm.endsWith('consumo') && /^m[ií]nimo\.?$/i.test(curBNorm)) ||
+        (prevBNorm.endsWith('leitura a') && /^(maior|menor)\.?$/i.test(curBNorm)) ||
+        (prevBNorm.endsWith('confirmada em') && /^campo\s*\(\)\.?$/i.test(curBNorm)) ||
+        /^(em\s+campo\s*\(\)|campo\s*\(\)|acertada|leitura\s+a\s+(maior|menor)|consumo\s+m[ií]nimo)\.?$/i.test(curBNorm))
+    ) {
+      colBSlice[k - 1] = `${prevB} ${curB}`.trim();
+      merged = true;
+    }
+    if (merged) {
+      colASlice.splice(k, 1);
+      colBSlice.splice(k, 1);
+      k--;
+    }
+  }
+
+  // Quando o PDF gera blocos de 4 ou 5 linhas para o mesmo cliente (linhas extras de endereço quebrado ou números soltos
+  // que zeram para ["", ""] após limpeza), normalizar blocos > 3 linhas removendo excessos vazios para manter a cadência de 3 linhas do VBA.
+  if (hdrRow >= 0 && colASlice.length > 4) {
+    let bIdx = 1;
+    while (bIdx < colASlice.length) {
+      const mNorm = normalizeConsistenciaMedidorCell(colASlice[bIdx] ?? '');
+      if (!isStrictMeterCode(mNorm)) {
+        bIdx++;
+        continue;
+      }
+      let nextM = bIdx + 1;
+      while (nextM < colASlice.length) {
+        const candNorm = normalizeConsistenciaMedidorCell(colASlice[nextM] ?? '');
+        if (isStrictMeterCode(candNorm)) break;
+        nextM++;
+      }
+      let blockLen = nextM - bIdx;
+      if (blockLen > 3) {
+        const isRowEffectivelyEmpty = (idx: number): boolean => {
+          const ca = cleanAuxString(colASlice[idx] ?? '');
+          const cb = cleanAuxString(colBSlice[idx] ?? '');
+          const caClean = isValidConsistenciaColA(ca) ? ca : '';
+          const cbClean = isValidConsistenciaColB(cb) ? cb : '';
+          return caClean === '' && cbClean === '';
+        };
+        const hasObservacaoRow = (() => {
+          for (let j = bIdx + 1; j < nextM; j++) {
+            const ca = cleanAuxString(colASlice[j] ?? '');
+            const cb = cleanAuxString(colBSlice[j] ?? '');
+            const caClean = isValidConsistenciaColA(ca) ? ca : '';
+            const cbClean = isValidConsistenciaColB(cb) ? cb : '';
+            if (caClean === '' && isDescriptiveMotivo(cbClean)) return true;
+          }
+          return false;
+        })();
+        const maxEmptyAllowed = hasObservacaoRow ? 0 : 1;
+        const emptyIndices: number[] = [];
+        for (let j = bIdx + 1; j < nextM; j++) {
+          if (isRowEffectivelyEmpty(j)) emptyIndices.push(j);
+        }
+        // Remover de trás para frente deixando no máximo `maxEmptyAllowed` linhas vazias de preenchimento
+        const toRemove = emptyIndices.slice(maxEmptyAllowed);
+        for (let rPos = toRemove.length - 1; rPos >= 0 && blockLen > 3; rPos--) {
+          const delIdx = toRemove[rPos];
+          colASlice.splice(delIdx, 1);
+          colBSlice.splice(delIdx, 1);
+          nextM--;
+          blockLen--;
+        }
+      }
+      bIdx = nextM;
+    }
+  }
+
+  if (hdrRow >= 0 && colBSlice.length >= 3) {
+    const a2 = normalizeText(colASlice[2] ?? '');
+    const b0 = normalizeText(colBSlice[0]);
+    const b1 = normalizeText(colBSlice[1]);
+    const b2 = normalizeText(colBSlice[2]);
+    const isMotivoLabel = (n: string) => exactMotivoHeaders.has(n) || n.includes('motivo');
+    const isTopBlankOrSubHdr = (n: string) => n === '' || isHeaderOrFragmentB(n);
+    const a2IsConsMedio = isConsMedioText(a2, colASlice[2] ?? '');
+    if (
+      isTopBlankOrSubHdr(b0) &&
+      (isMotivoLabel(b2) ||
+        (isTopBlankOrSubHdr(b1) && a2IsConsMedio) ||
+        (b0 === '' &&
+          b1 === '' &&
+          !isStrictMeterCode(colASlice[2] ?? '') &&
+          !isDescriptiveMotivo(colBSlice[2] ?? '')))
+    ) {
+      colBSlice.splice(0, 2);
+      const b0After = cleanAuxString(colBSlice[0] ?? '');
+      const b0AfterNorm = normalizeText(b0After);
+      if (b0After && (isMotivoLabel(b0AfterNorm) || isHeaderOrFragmentB(b0AfterNorm))) {
+        rawColBHeader = b0After;
+      }
+    } else if (isTopBlankOrSubHdr(b0) && isMotivoLabel(b1) && !a2IsConsMedio) {
+      colBSlice.splice(0, 1);
+      const b0After = cleanAuxString(colBSlice[0] ?? '');
+      const b0AfterNorm = normalizeText(b0After);
+      if (b0After && (isMotivoLabel(b0AfterNorm) || isHeaderOrFragmentB(b0AfterNorm))) {
+        rawColBHeader = b0After;
+      }
+    } else if (isTopBlankOrSubHdr(b0) && isMotivoLabel(b1) && a2IsConsMedio) {
+      // Cabeçalho de 3 linhas em A (Medidor / "" / Cons. Médio) onde B trouxe Observação na linha 0 e Motivo na linha 1:
+      // preservar alinhamento de 3 linhas limpando os sub-rótulos sem Shift de 1 linha (evita colar 00048/08140 em Cons. Médio/0).
+      rawColBHeader = cleanAuxString(colBSlice[1] ?? '') || rawColBHeader;
+      colBSlice[0] = '';
+      colBSlice[1] = '';
+    }
+  }
+
+  const normRawB = normalizeText(rawColBHeader);
+  const colBHeader =
+    !rawColBHeader ||
+    normRawB === 'consistencia' ||
+    normRawB === 'motivo' ||
+    isHeaderOrFragmentB(normRawB)
+      ? 'Motivo'
+      : rawColBHeader;
+
+  const startDataIdx = hdrRow >= 0 ? 1 : 0;
+  const maxSliceLen = Math.max(colASlice.length, colBSlice.length);
+  const extractedPairs: Array<[string, string]> = [];
+
+  for (let i = startDataIdx; i < maxSliceLen; i++) {
+    const rawA = colASlice[i] ?? '';
+    let b = normalizeConsistenciaMotivoText(colBSlice[i] ?? '');
+    let a = cleanAuxString(rawA);
+
+    if (a === '' && b === '') continue;
+
+    // Se o PDF juntou Medidor + Motivo na mesma célula (ex.: "AMP255451778 Possibilidade de erro..."), separar via Regex
+    const gluedA = splitConsistenciaGluedCell(a);
+    if (gluedA) {
+      a = gluedA.meter;
+      if (b === '' && /[a-zA-Z]{2,}/.test(gluedA.trailingMotivo)) {
+        b = normalizeConsistenciaMotivoText(gluedA.trailingMotivo);
+      }
+    } else {
+      a = normalizeConsistenciaMedidorCell(a);
+    }
+
+    // Se a coluna A veio vazia mas a coluna B tem "AMP255451778 Possibilidade de erro...", separar para A e B
+    if (a === '' && b !== '') {
+      const gluedB = splitConsistenciaGluedCell(b);
+      if (gluedB) {
+        a = gluedB.meter;
+        b = /[a-zA-Z]{2,}/.test(gluedB.trailingMotivo)
+          ? normalizeConsistenciaMotivoText(gluedB.trailingMotivo)
+          : '';
+      } else if (isStrictMeterCode(b)) {
+        a = b;
+        b = '';
+      }
+    }
+
+    const na = normalizeText(a);
+    const nb = normalizeText(b);
+
+    // Ignorar cabeçalhos repetidos em quebras de página do PDF (ex.: "Medidor | CTE", "Medidor | Motivo")
+    if (
+      !/\d/.test(a) &&
+      na === 'medidor' &&
+      (nb === '' || nb === 'motivo' || nb === 'cte' || nb === 'observacao' || nb.includes('consistencia'))
+    ) {
+      continue;
+    }
+
+    // Remover eventuais linhas de filtro sintéticas logo após o cabeçalho (ex.: "Filtro: Todos | 00048")
+    if (extractedPairs.length === 0 && /^filtro:/i.test(a)) {
+      continue;
+    }
+
+    // Validação rigorosa da Coluna A (Medidor): rejeitar/zerar endereços, CX/AP/CS, Pág., 10/26 e números soltos >= 4 dígitos (12194, 1001)
+    if (a !== '' && !isValidConsistenciaColA(a)) {
+      a = '';
+      if (rawMaxCols <= 2 && /^\d+$/.test(b)) {
+        b = '';
+      }
+    }
+
+    // PASSO 3: Juntar textos quebrados (ex.: "...consumo m?" + "nimo" -> "...consumo mínimo",
+    // ou "consumo" + "mínimo" / "leitura a" + "maior"/"menor" / "confirmada em" + "campo ()" / continuação em minúscula).
+    // Caso contrário, "nimo" é fragmento órfão do cabeçalho "L. Mínimo" e deve ser descartado.
+    const aIsBlankOrSmallCounter = a === '' || /^\d{1,4}$/.test(a);
+    if (aIsBlankOrSmallCounter && /^n[ií]mo\.?$/i.test(b.trim())) {
+      const prev = extractedPairs[extractedPairs.length - 1];
+      if (prev && /(?:^|\s)(?:consumo\s+)?m[ií?\-]?$/i.test(prev[1].trim())) {
+        const suffixDot = b.trim().endsWith('.') ? '.' : '';
+        prev[1] = `${prev[1].trim().replace(/m[ií?\-]?$/i, 'mínimo')}${suffixDot}`;
+      }
+      if (a === '') continue;
+      b = '';
+    }
+    if (aIsBlankOrSmallCounter && b !== '' && extractedPairs.length > 0 && extractedPairs[extractedPairs.length - 1][1] !== '') {
+      const prev = extractedPairs[extractedPairs.length - 1];
+      const prevNorm = normalizeText(prev[1]);
+      const bTrim = b.trim();
+      const bNorm = normalizeText(bTrim);
+      const prevIsDescriptive = isDescriptiveMotivo(prev[1]) && prevNorm !== 'desligado';
+      const isKnownMotivoContinuation =
+        (prevNorm.endsWith('consumo') && /^m[ií]nimo\.?$/i.test(bNorm)) ||
+        (prevNorm.endsWith('leitura a') && /^(maior|menor)\.?$/i.test(bNorm)) ||
+        (prevNorm.endsWith('confirmada em') && /^campo\s*\(\)\.?$/i.test(bNorm)) ||
+        (prevIsDescriptive &&
+          bNorm !== 'desligado' &&
+          !isHeaderOrFragmentB(bNorm) &&
+          !/^\d+$/.test(bTrim) &&
+          !isStrictMeterCode(bTrim) &&
+          (/^(em\s+campo\s*\(\)|campo\s*\(\)|acertada|leitura\s+a\s+(maior|menor)|consumo\s+m[ií]nimo)\.?$/i.test(
+            bNorm,
+          ) ||
+            (/^[a-záéíóúãõç]/.test(bTrim) &&
+              !/^(leitura\s+confirmada|impedimento|possibilidade|ligacao|cons-|faturada)/i.test(bNorm) &&
+              isValidConsistenciaColB(bTrim))));
+      if (isKnownMotivoContinuation) {
+        prev[1] = `${prev[1].trim()} ${bTrim}`.trim();
+        if (a === '') continue;
+        b = '';
+      }
+    }
+
+    if (b !== '' && !isValidConsistenciaColB(b)) {
+      b = '';
+    }
+
+    if (a === '' && b === '') continue;
+
+    extractedPairs.push([a || '', b || '']);
+  }
+
+  // Remover eventuais linhas de filtro sintéticas restantes no início
+  let dropSynthetic = 0;
+  while (
+    dropSynthetic < extractedPairs.length &&
+    /^filtro:/i.test(extractedPairs[dropSynthetic][0])
+  ) {
+    dropSynthetic++;
+  }
+  const joinedPairs: Array<[string, string]> = extractedPairs
+    .slice(dropSynthetic)
+    .map(([a, b]) => [a, b]);
+
+  // PASSO 2 (CORAÇÃO DA CORREÇÃO): Regra do "Shift Up" — alinhar Medidor (Col D) e Motivo descritivo (Col E) na mesma linha
+  // Quando um Medidor Válido tem Col B vazia ou contém número de leitura (ex.: 00048/08140), procurar nas próximas linhas
+  // (até o próximo Medidor / Cons. Médio) por um Motivo descritivo, mover esse Motivo para a linha do Medidor,
+  // deslocar o número de leitura (se houver) para a linha de baixo e remover a linha de origem vazia (Shift Up).
+  console.log(`[CONSISTENCIA] Antes do Shift Up (amostra): ${JSON.stringify(joinedPairs.slice(0, 12))}`);
+
+  const alignedPairs: Array<[string, string]> = [];
+  for (let i = 0; i < joinedPairs.length; i++) {
+    const curA = joinedPairs[i][0];
+    let curB = joinedPairs[i][1];
+    let displacedReadingNum = '';
+
+    const needsMotivo = isStrictMeterCode(curA) && (curB === '' || /^\d{4,6}$/.test(curB));
+    if (needsMotivo) {
+      let bestK = -1;
+      let numMotivoK = -1;
+      let desligadoK = -1;
+      for (let k = i + 1; k <= Math.min(joinedPairs.length - 1, i + 8); k++) {
+        const candA = joinedPairs[k][0];
+        const candB = joinedPairs[k][1];
+        if (isStrictMeterCode(candA) || isConsMedioText(normalizeText(candA), candA)) {
+          break;
+        }
+        if (!isDescriptiveMotivo(candB)) continue;
+        const candBNorm = normalizeText(candB);
+        if (candA === '' || candA === '0') {
+          if (candBNorm === 'desligado') {
+            if (desligadoK < 0) desligadoK = k;
+          } else {
+            bestK = k;
+            break;
+          }
+        } else if (/^\d{1,4}$/.test(candA) && candBNorm !== 'desligado') {
+          if (numMotivoK < 0) numMotivoK = k;
+        }
+      }
+      const chosenK = bestK >= 0 ? bestK : numMotivoK >= 0 ? numMotivoK : desligadoK;
+      if (chosenK >= 0) {
+        if (/^\d{4,6}$/.test(curB)) {
+          displacedReadingNum = curB;
+        }
+        curB = joinedPairs[chosenK][1];
+        joinedPairs[chosenK][1] = '';
+      } else if (/^\d{4,6}$/.test(curB)) {
+        displacedReadingNum = curB;
+        curB = '';
+      }
+    }
+
+    // Nunca deixar código de leitura de 4-6 dígitos (00048, 08140) colado na mesma linha do cabeçalho literal "Cons. Médio";
+    // contadores numéricos (0, 4, 26, 872, 1744) com número em B (ex.: 0|7133, 1744|00137, 0|20787) devem ser mantidos juntos.
+    if (isConsMedioText(normalizeText(curA), curA) && /^\d{4,6}$/.test(curB)) {
+      alignedPairs.push(['', curB]);
+      alignedPairs.push([curA, '']);
+      continue;
+    }
+
+    if (curA !== '' || curB !== '') {
+      alignedPairs.push([curA, curB]);
+    }
+    if (displacedReadingNum !== '') {
+      alignedPairs.push(['', displacedReadingNum]);
+    }
+  }
+  console.log(`[CONSISTENCIA] Depois do Shift Up (amostra): ${JSON.stringify(alignedPairs.slice(0, 12))}`);
+
+  // RemoveDuplicates considerando ambas as colunas (keep='first'), igual ao VBA
+  const seen = new Set<string>();
+  const rows: Array<[string, string]> = [];
+  for (const [a, b] of alignedPairs) {
+    const key = `${a}\u0001${b}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      rows.push([a, b]);
+    }
+  }
+
+  const foundValidMeter = rows.some(([a]) => isStrictMeterCode(a));
+  if ((!foundMedidorOrConsHeader && !foundValidMeter) || rows.length === 0) {
+    const msg = !foundMedidorOrConsHeader
+      ? 'Não foi possível encontrar a coluna "Medidor" na planilha de Consistência. Verifique se o arquivo enviado corresponde ao relatório correto.'
+      : 'A tabela do PDF não pôde ser lida corretamente.';
+    if (fromPdf) {
+      throw new PdfConversionError(msg);
+    }
+    throw new CemigValidationError(msg);
+  }
+
+  console.log(`[CONSISTENCIA] Depois da limpeza (amostra): ${JSON.stringify(rows.slice(0, 12))}`);
+  console.log(
+    `[CONSISTENCIA] DataFrame final (D/E) antes de colar na aba Filtros (total=${rows.length}): ${JSON.stringify(rows.slice(0, 20))}`,
+  );
+  console.log(`[CONSISTENCIA] Linhas após remoção de lixo e duplicatas: ${rows.length}.`);
+  console.log(`[CONSISTENCIA] Linhas válidas extraídas: ${rows.length}. Colunas: [Medidor, Motivo].`);
+  console.log('[CONSISTENCIA] Dados alinhados com sucesso. Colando nas colunas D e E da aba Filtros.');
+  console.log(
+    `[DIAG] Planilha auxiliar Consistencia: ${rows.length} linhas carregadas (cabeçalho=${hdrRow >= 0 ? 'sim' : 'não'})`,
+  );
+  return { colAHeader: 'Medidor', colBHeader, rows };
+}
+
+const FOTOS_NON_METER_KEYWORDS = new Set([
+  'cemig',
+  'contrato',
+  'relatorio',
+  'instalacao',
+  'medidor',
+  'endereco',
+  'coordenadas',
+  'motivo',
+  'data',
+  'hora',
+  'status',
+  'fotos',
+  'foto',
+  'observacao',
+  'leitura',
+  'executada',
+  'unidade',
+  'pagina',
+  'pag',
+  'filtro',
+  'reg',
+  'oc',
+  'ok',
+  'nok',
+  'pend',
+  'pendente',
+]);
+
+function isValidFotosMeterToken(val: string): boolean {
+  const t = cleanAuxString(val);
+  if (!t || /\s/.test(t) || looksLikeConsistenciaAddress(t)) return false;
+  const normT = normalizeText(t);
+  if (!normT || FOTOS_NON_METER_KEYWORDS.has(normT)) return false;
+  if (/^(cx|ap|cs)\b/i.test(t) || /^(cx|ap|cs)\d+$/i.test(t) || /^(ok|nok|pend)-/i.test(t)) {
+    return false;
+  }
+  if (/\bpag\.?\b|\bpagina\b/i.test(normT)) return false;
+  // Padrão CEMIG (ex.: ART230412637, ARL260107572, APG176044248)
+  if (/^[A-Za-z]{2,4}\d{5,12}$/.test(t)) {
+    const p3 = t.slice(0, 3).toUpperCase();
+    return !NON_METER_3LETTER_PREFIXES.has(p3);
+  }
+  // Códigos alfanuméricos de medidor com separador e dígito final (ex.: MED_RURAL_0)
+  if (/^[A-Za-z]{2,}[A-Za-z0-9]*[_-][A-Za-z0-9_-]*\d+$/.test(t) && t.length >= 5) {
+    const lead3 = t.slice(0, 3).toUpperCase();
+    return !NON_METER_3LETTER_PREFIXES.has(lead3);
+  }
+  return false;
+}
+
+function extractFotosMeterFromCell(raw: string): string | null {
+  const c = cleanAuxString(raw);
+  if (!c || looksLikeConsistenciaAddress(c)) return null;
+  const normC = normalizeText(c);
+  if (/^(cx|ap|cs)\b/i.test(c) || /\bpag\.?\b|\bpagina\b/i.test(normC)) return null;
+  if (isValidFotosMeterToken(c)) return c;
+  const glued = splitConsistenciaGluedCell(c);
+  if (glued && isValidFotosMeterToken(glued.meter)) return glued.meter;
+  const normM = normalizeConsistenciaMedidorCell(c);
+  if (isValidFotosMeterToken(normM)) return normM;
+  if (/\s/.test(c)) {
+    for (const tok of c.split(/\s+/)) {
+      if (isValidFotosMeterToken(tok)) return tok;
+    }
+  }
+  return null;
+}
+
+function cleanFotosGrid(
+  rawGrid: Grid,
+  fromPdf: boolean,
+): { colBHeader: string | null; rows: Array<[string, string]> } {
+  let workingGrid: Grid = rawGrid.map((r) => r.map((c) => cleanAuxString(c)));
+  const rawMaxCols = workingGrid.reduce((m, r) => Math.max(m, r.length), 0);
+
+  console.log(`[FOTOS] Linhas lidas: ${rawGrid.length}.`);
+  const beforeSample = workingGrid
+    .filter((r) => r.some((c) => c !== ''))
+    .slice(0, 8)
+    .map((r) => r.filter((c) => c !== ''));
+  console.log(`[FOTOS] Antes da limpeza (amostra): ${JSON.stringify(beforeSample)}`);
+
+  const hasFotosSignalIn1Col = workingGrid.some((r) =>
+    /\bmedidor\b|[A-Za-z]{3}\s*\d{6,12}/i.test(r.join(' ')),
+  );
+  if (fromPdf && (rawGrid.length === 0 || (rawMaxCols < 2 && !hasFotosSignalIn1Col))) {
+    throw new PdfConversionError('A tabela do PDF não pôde ser lida corretamente.');
+  }
+
+  // Caso PDF tenha colapsado em 1 única coluna, separar linha com Medidor antes da detecção de colunas
+  if (fromPdf && workingGrid.every((r) => r.filter((c) => c !== '').length <= 1)) {
+    workingGrid = workingGrid.map((r) => {
+      const only = r.find((c) => c !== '') ?? '';
+      if (!only) return ['', ''];
+      if (/^(?:instalac[ao]+\s+)?medidor\b/i.test(normalizeText(only))) {
+        return ['Medidor', ''];
+      }
+      const m = extractFotosMeterFromCell(only);
+      if (m) return [m, ''];
+      return ['', only];
+    });
+  }
+
+  const maxCols = workingGrid.reduce((m, r) => Math.max(m, r.length), 0);
+
+  let hdrRow = -1;
+  let keyCol = rawMaxCols >= 3 ? 1 : 0;
+
+  const medidorCandidates: Array<{ r: number; c: number; score: number }> = [];
+  const scanLimit = Math.min(workingGrid.length, 45);
+  for (let r = 0; r < scanLimit; r++) {
+    const row = workingGrid[r];
+    for (let c = 0; c < row.length; c++) {
+      const nc = normalizeText(row[c]);
+      if (!isMedidorHeaderCell(nc, row[c])) continue;
+      let meterHits = 0;
+      let neighborHits = 0;
+      for (let rr = r + 1; rr < Math.min(workingGrid.length, r + 60); rr++) {
+        if (extractFotosMeterFromCell(workingGrid[rr]?.[c] ?? '') !== null) {
+          meterHits++;
+        } else if (
+          (c > 0 && extractFotosMeterFromCell(workingGrid[rr]?.[c - 1] ?? '') !== null) ||
+          extractFotosMeterFromCell(workingGrid[rr]?.[c + 1] ?? '') !== null
+        ) {
+          neighborHits++;
+        }
+      }
+      const score =
+        (meterHits > 0 ? 1000 : neighborHits > 0 ? 500 : 0) +
+        (nc === 'medidor' ? 50 : 10) +
+        Math.min(meterHits, 20) * 10 +
+        Math.min(neighborHits, 20) * 4 -
+        r * 2;
+      medidorCandidates.push({ r, c, score });
+    }
+  }
+
+  if (medidorCandidates.length > 0) {
+    medidorCandidates.sort((a, b) => b.score - a.score);
+    hdrRow = medidorCandidates[0].r;
+    keyCol = medidorCandidates[0].c;
+  }
+
+  const foundMedidorHeader = hdrRow >= 0;
+
+  // Fallback por conteúdo quando não houver linha explícita de cabeçalho (ex.: arquivo sem cabeçalho)
+  if (hdrRow < 0 && maxCols >= 1) {
+    let bestC = keyCol;
+    let bestHits = 0;
+    for (let c = 0; c < maxCols; c++) {
+      let hits = 0;
+      for (let r = 0; r < Math.min(workingGrid.length, 80); r++) {
+        if (extractFotosMeterFromCell(workingGrid[r]?.[c] ?? '') !== null) hits++;
+      }
+      if (hits > bestHits) {
+        bestHits = hits;
+        bestC = c;
+      }
+    }
+    if (bestHits > 0) {
+      keyCol = bestC;
+    }
+  }
+
+  // Colunas adjacentes que sabidamente não são Medidor (ex.: Endereço, Coordenadas, Motivo, Data, Hora, Leitura Executada)
+  const excludedNeighborCols = new Set<number>();
+  if (hdrRow >= 0 && maxCols >= 3) {
+    const hStart = Math.max(0, hdrRow - 2);
+    const hEnd = Math.min(workingGrid.length - 1, hdrRow + 2);
+    for (let c = 0; c < maxCols; c++) {
+      if (c === keyCol) continue;
+      for (let r = hStart; r <= hEnd; r++) {
+        const nh = normalizeText(workingGrid[r]?.[c] ?? '');
+        if (!nh) continue;
+        if (/\b(endereco|coordenadas|motivo|observac|situac|data|hora|leitura)\b/.test(nh)) {
+          excludedNeighborCols.add(c);
+          break;
+        }
+      }
+    }
+  }
+
+  let colBHeader = 'Status';
+  if (rawMaxCols <= 2 && hdrRow >= 0) {
+    const valCol = keyCol === 0 ? 1 : 0;
+    const rawB = cleanAuxString(workingGrid[hdrRow]?.[valCol] ?? '');
+    const normB = normalizeText(rawB);
+    if (
+      rawB &&
+      !/\d/.test(rawB) &&
+      !/\b(cemig|contrato|pag\.?|pagina|relatorio|unidade de leitura)\b/.test(normB)
+    ) {
+      colBHeader = rawB;
+    }
+  }
+
+  const sliceStart = hdrRow >= 0 ? hdrRow + 1 : 0;
+  const rows: Array<[string, string]> = [];
+
+  for (let r = sliceStart; r < workingGrid.length; r++) {
+    const row = workingGrid[r];
+    if (!row.some((c) => c !== '')) continue;
+
+    // Descartar cabeçalhos repetidos em quebras de página
+    if (row.some((c) => isMedidorHeaderCell(normalizeText(c), c))) continue;
+
+    const keyRaw = cleanAuxString(row[keyCol] ?? '');
+    let meter = extractFotosMeterFromCell(keyRaw);
+
+    if (!meter) {
+      const joinedRow = row.map((c) => normalizeText(c)).join(' ');
+      const isBannerNoise =
+        joinedRow.includes('cemig distribuicao') ||
+        joinedRow.includes('unidade de leitura') ||
+        joinedRow.includes('relatorio') ||
+        /\bpag\.?\s*\d+|\bpagina\s+\d+|\bcontrato\b|^filtro:|^leiturista:/i.test(joinedRow) ||
+        /\bcemig\b/i.test(joinedRow);
+      if (isBannerNoise) continue;
+
+      // Recuperar medidor deslocado ou colado em coluna vizinha (ex.: Instalação + Medidor em Col 0)
+      for (let offset = 1; offset < maxCols; offset++) {
+        const candIndices: number[] = [];
+        if (keyCol - offset >= 0) candIndices.push(keyCol - offset);
+        if (keyCol + offset < maxCols) candIndices.push(keyCol + offset);
+        for (const sc of candIndices) {
+          if (excludedNeighborCols.has(sc)) continue;
+          const mFound = extractFotosMeterFromCell(row[sc] ?? '');
+          if (mFound) {
+            meter = mFound;
+            break;
+          }
+        }
+        if (meter) break;
+      }
+    }
+
+    if (!meter) continue;
+    rows.push([meter, 'OK']);
+  }
+
+  if (rows.length === 0) {
+    if (fromPdf) {
+      throw new PdfConversionError('A tabela do PDF não pôde ser lida corretamente.');
+    }
+    if (!foundMedidorHeader && workingGrid.some((r) => r.some((c) => c !== ''))) {
+      throw new CemigValidationError(
+        'Não foi possível encontrar a coluna "Medidor" na planilha de Fotos. Verifique se o arquivo enviado corresponde ao relatório correto.',
+      );
+    }
+  }
+
+  console.log(`[FOTOS] Depois da limpeza (amostra): ${JSON.stringify(rows.slice(0, 12))}`);
+  console.log(
+    `[FOTOS] DataFrame final (J/K) antes de colar na aba Filtros (total=${rows.length}): ${JSON.stringify(rows.slice(0, 20))}`,
+  );
+  console.log(
+    `[FOTOS] Linhas válidas extraídas (mantendo registros repetidos): ${rows.length}. Colunas: [Medidor, Status].`,
+  );
+  console.log(
+    `[DIAG] Planilha auxiliar Fotos: ${rows.length} linhas carregadas (cabeçalho=${hdrRow >= 0 ? 'sim' : 'não'})`,
   );
   return { colBHeader, rows };
 }
 
-function prepareFiltrosContext(
+async function readAuxPairColumns(
+  buffer: Buffer,
+  auxName: string,
+  pdfKind: AuxPdfKind,
+  fileName?: string | null,
+): Promise<{ colAHeader?: string; colBHeader: string | null; rows: Array<[string, string]> }> {
+  const fromPdf = isPdfBuffer(buffer, fileName);
+  try {
+    const rawGrid = fromPdf
+      ? await extractAuxPdfRawGrid(buffer, pdfKind, fileName)
+      : readWorkbookSheetAsGrid(buffer, undefined, true).grid;
+
+    if (pdfKind === 'consistencia') {
+      return cleanConsistenciaGrid(rawGrid, fromPdf);
+    }
+    if (pdfKind === 'fotos') {
+      return cleanFotosGrid(rawGrid, fromPdf);
+    }
+    return cleanNosbGrid(rawGrid, fromPdf);
+  } catch (err) {
+    if (err instanceof PdfConversionError || err instanceof CemigValidationError) {
+      throw err;
+    }
+    if (fromPdf) {
+      throw new PdfConversionError(
+        `Tabela não encontrada no PDF. Verifique o arquivo. Detalhe: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    throw err;
+  }
+}
+
+async function prepareFiltrosContext(
   planilha3Buffer: Buffer | null | undefined,
   embeddedP3: Grid | null,
   populateP3FromStage2: boolean,
@@ -883,6 +2456,9 @@ function prepareFiltrosContext(
   consistenciaBuffer?: Buffer | null,
   nosbBuffer?: Buffer | null,
   fotosBuffer?: Buffer | null,
+  consistenciaFileName?: string | null,
+  nosbFileName?: string | null,
+  fotosFileName?: string | null,
 ) {
   let p3Grid: Grid = [];
   let planilha3Provided = false;
@@ -917,12 +2493,12 @@ function prepareFiltrosContext(
   if (!p3Grid[0][9]?.trim()) p3Grid[0][9] = 'Fotos';
 
   const writeAuxToFiltrosCols = (
-    auxData: { colBHeader: string | null; rows: Array<[string, string]> },
+    auxData: { colAHeader?: string; colBHeader: string | null; rows: Array<[string, string]> },
     keyColIdx: number,
     valColIdx: number,
     fixedKeyHeader: string,
   ) => {
-    p3Grid[0][keyColIdx] = fixedKeyHeader;
+    p3Grid[0][keyColIdx] = auxData.colAHeader || fixedKeyHeader;
     if (auxData.colBHeader) {
       p3Grid[0][valColIdx] = auxData.colBHeader;
     }
@@ -930,29 +2506,95 @@ function prepareFiltrosContext(
       p3Grid[r][keyColIdx] = '';
       p3Grid[r][valColIdx] = '';
     }
-    const requiredRows = 1 + auxData.rows.length;
+    const validRows = auxData.rows.filter(
+      ([a, b]) => cleanAuxString(a) !== '' || cleanAuxString(b) !== '',
+    );
+    const requiredRows = 1 + validRows.length;
     while (p3Grid.length < requiredRows) {
       p3Grid.push(Array.from({ length: Math.max(p3Grid[0].length, 11) }, () => ''));
     }
-    for (let i = 0; i < auxData.rows.length; i++) {
-      p3Grid[1 + i][keyColIdx] = auxData.rows[i][0];
-      p3Grid[1 + i][valColIdx] = auxData.rows[i][1];
+    for (let i = 0; i < validRows.length; i++) {
+      p3Grid[1 + i][keyColIdx] = validRows[i][0];
+      p3Grid[1 + i][valColIdx] = validRows[i][1];
     }
   };
 
+  let pastedConsistencia = false;
+  let pastedNosb = false;
+
   if (consistenciaBuffer && consistenciaBuffer.length > 0) {
-    const aux = readAuxPairColumns(consistenciaBuffer, 'Consistencia');
-    writeAuxToFiltrosCols(aux, 3, 4, 'Consistencia');
+    const fromPdf = isPdfBuffer(consistenciaBuffer, consistenciaFileName);
+    const aux = await readAuxPairColumns(
+      consistenciaBuffer,
+      'Consistencia',
+      'consistencia',
+      consistenciaFileName,
+    );
+    if (aux.rows.length > 0) {
+      writeAuxToFiltrosCols(aux, 3, 4, 'Medidor');
+      pastedConsistencia = true;
+      console.log('[CONSISTENCIA] Dados colados com sucesso na aba Filtros (D e E).');
+    }
+    if (fromPdf) {
+      let pastedCount = 0;
+      for (let r = 1; r < p3Grid.length; r++) {
+        if ((p3Grid[r][3] ?? '').trim() !== '' || (p3Grid[r][4] ?? '').trim() !== '') {
+          pastedCount++;
+        }
+      }
+      const match = pastedCount === aux.rows.length;
+      console.log(`[PDF] Dados colados no destino: aba Filtros D/E com ${pastedCount} linhas`);
+      console.log(`[PDF] Match com o Excel correspondente: ${match ? 'sim' : 'não'}`);
+      console.log(
+        `[DIAG] Match de linhas coladas (Consistencia): rotina=${aux.rows.length}, aba Filtros D/E=${pastedCount} (${match ? 'sim' : 'não'})`,
+      );
+    }
     planilha3Provided = true;
   }
   if (nosbBuffer && nosbBuffer.length > 0) {
-    const aux = readAuxPairColumns(nosbBuffer, 'Nosb');
-    writeAuxToFiltrosCols(aux, 6, 7, 'Nosb');
+    const fromPdf = isPdfBuffer(nosbBuffer, nosbFileName);
+    const aux = await readAuxPairColumns(nosbBuffer, 'Nosb', 'nosb', nosbFileName);
+    if (aux.rows.length > 0) {
+      writeAuxToFiltrosCols(aux, 6, 7, 'Nosb');
+      pastedNosb = true;
+    }
+    if (fromPdf) {
+      let pastedCount = 0;
+      for (let r = 1; r < p3Grid.length; r++) {
+        if ((p3Grid[r][6] ?? '').trim() !== '' || (p3Grid[r][7] ?? '').trim() !== '') {
+          pastedCount++;
+        }
+      }
+      const match = pastedCount === aux.rows.length;
+      console.log(`[PDF] Dados colados no destino: aba Filtros G/H com ${pastedCount} linhas`);
+      console.log(`[PDF] Match com o Excel correspondente: ${match ? 'sim' : 'não'}`);
+      console.log(
+        `[DIAG] Match de linhas coladas (Nosb): rotina=${aux.rows.length}, aba Filtros G/H=${pastedCount} (${match ? 'sim' : 'não'})`,
+      );
+    }
     planilha3Provided = true;
   }
+  if (pastedConsistencia || pastedNosb) {
+    console.log('[FILTROS] Dados de Consistencia colados em D/E. Dados de Nosb colados em G/H.');
+  }
   if (fotosBuffer && fotosBuffer.length > 0) {
-    const aux = readAuxPairColumns(fotosBuffer, 'Fotos');
+    const fromPdf = isPdfBuffer(fotosBuffer, fotosFileName);
+    const aux = await readAuxPairColumns(fotosBuffer, 'Fotos', 'fotos', fotosFileName);
     writeAuxToFiltrosCols(aux, 9, 10, 'Fotos');
+    if (fromPdf) {
+      let pastedCount = 0;
+      for (let r = 1; r < p3Grid.length; r++) {
+        if ((p3Grid[r][9] ?? '').trim() !== '' || (p3Grid[r][10] ?? '').trim() !== '') {
+          pastedCount++;
+        }
+      }
+      const match = pastedCount === aux.rows.length;
+      console.log(`[PDF] Dados colados no destino: aba Filtros J/K com ${pastedCount} linhas`);
+      console.log(`[PDF] Match com o Excel correspondente: ${match ? 'sim' : 'não'}`);
+      console.log(
+        `[DIAG] Match de linhas coladas (Fotos): rotina=${aux.rows.length}, aba Filtros J/K=${pastedCount} (${match ? 'sim' : 'não'})`,
+      );
+    }
     planilha3Provided = true;
   }
 
@@ -969,7 +2611,15 @@ function prepareFiltrosContext(
     }
 
     const kD = (row[3] ?? '').trim();
-    if (kD && normalizeText(kD) !== 'consistencia' && !p3LookupDE.has(kD)) {
+    if (
+      r > 0 &&
+      kD &&
+      normalizeText(kD) !== 'consistencia' &&
+      normalizeText(kD) !== 'medidor' &&
+      normalizeText(kD) !== 'cons. medio' &&
+      normalizeText(kD) !== 'cons medio' &&
+      !p3LookupDE.has(kD)
+    ) {
       p3LookupDE.set(kD, (row[4] ?? '').trim());
     }
 
@@ -979,7 +2629,12 @@ function prepareFiltrosContext(
     }
 
     const kJ = (row[9] ?? '').trim();
-    if (kJ && normalizeText(kJ) !== 'fotos' && !p3LookupJK.has(kJ)) {
+    if (
+      kJ &&
+      normalizeText(kJ) !== 'fotos' &&
+      normalizeText(kJ) !== 'medidor' &&
+      !p3LookupJK.has(kJ)
+    ) {
       p3LookupJK.set(kJ, (row[10] ?? '').trim());
     }
   }
@@ -1659,8 +3314,11 @@ async function processLeitura3LineLayout(params: {
   embeddedP3: Grid | null;
   planilha3Buffer: Buffer | null | undefined;
   consistenciaBuffer?: Buffer | null;
+  consistenciaFileName?: string | null;
   nosbBuffer?: Buffer | null;
+  nosbFileName?: string | null;
   fotosBuffer?: Buffer | null;
+  fotosFileName?: string | null;
   modeloRGeralBuffer?: Buffer | null;
   modeloRGeralFileName?: string | null;
   populateP3FromStage2: boolean;
@@ -1676,8 +3334,11 @@ async function processLeitura3LineLayout(params: {
     embeddedP3,
     planilha3Buffer,
     consistenciaBuffer,
+    consistenciaFileName,
     nosbBuffer,
+    nosbFileName,
     fotosBuffer,
+    fotosFileName,
     modeloRGeralBuffer,
     modeloRGeralFileName,
     populateP3FromStage2,
@@ -1937,7 +3598,7 @@ async function processLeitura3LineLayout(params: {
     p3LookupDE,
     p3LookupGH,
     p3LookupJK,
-  } = prepareFiltrosContext(
+  } = await prepareFiltrosContext(
     planilha3Buffer,
     embeddedP3,
     populateP3FromStage2,
@@ -1946,6 +3607,9 @@ async function processLeitura3LineLayout(params: {
     consistenciaBuffer,
     nosbBuffer,
     fotosBuffer,
+    consistenciaFileName,
+    nosbFileName,
+    fotosFileName,
   );
 
   const preferMDY = detectPreferMDY(
@@ -2106,9 +3770,13 @@ export async function processCemigWorkbook(
   );
   const populateP3FromStage2 = options.populatePlanilha3FromStage2 ?? true;
 
-  // Read Matriz workbook
-  const { sheetName, grid, planilha3Grid: embeddedP3 } =
-    readWorkbookSheetAsGrid(matrizBuffer);
+  // Read Matriz workbook (Excel inalterado; se PDF, converte antes para layout 010.xlsx)
+  const { sheetName, grid, planilha3Grid: embeddedP3 } = isPdfBuffer(
+    matrizBuffer,
+    options.matrizFileName,
+  )
+    ? await extractMatrizPdfTo010Grid(matrizBuffer, options.matrizFileName || 'Matriz.pdf')
+    : readWorkbookSheetAsGrid(matrizBuffer);
 
   validateCemigLayout(grid);
 
@@ -2132,8 +3800,11 @@ export async function processCemigWorkbook(
       embeddedP3,
       planilha3Buffer,
       consistenciaBuffer: options.consistenciaBuffer,
+      consistenciaFileName: options.consistenciaFileName,
       nosbBuffer: options.nosbBuffer,
+      nosbFileName: options.nosbFileName,
       fotosBuffer: options.fotosBuffer,
+      fotosFileName: options.fotosFileName,
       modeloRGeralBuffer: options.modeloRGeralBuffer,
       modeloRGeralFileName: options.modeloRGeralFileName,
       populateP3FromStage2,
@@ -2329,7 +4000,7 @@ export async function processCemigWorkbook(
     p3LookupDE,
     p3LookupGH,
     p3LookupJK,
-  } = prepareFiltrosContext(
+  } = await prepareFiltrosContext(
     planilha3Buffer,
     embeddedP3,
     populateP3FromStage2,
@@ -2338,6 +4009,9 @@ export async function processCemigWorkbook(
     options.consistenciaBuffer,
     options.nosbBuffer,
     options.fotosBuffer,
+    options.consistenciaFileName,
+    options.nosbFileName,
+    options.fotosFileName,
   );
 
   // --------------------------------------------------------------------------

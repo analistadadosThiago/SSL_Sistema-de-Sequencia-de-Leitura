@@ -11,6 +11,7 @@ import { createServer as createViteServer } from 'vite';
 import {
   CemigValidationError,
   DEFAULT_ALLOWED_LEITURISTAS,
+  PdfConversionError,
   processCemigWorkbook,
 } from './server/cemigProcessor.ts';
 import { generateSampleCemigMatrizBuffer } from './server/sampleCemigGenerator.ts';
@@ -34,6 +35,7 @@ const ALLOWED_UPLOAD_MIMES = new Set([
   'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
   'application/vnd.ms-excel.sheet.macroenabled.12',
   'application/vnd.ms-excel',
+  'application/pdf',
   'application/octet-stream',
 ]);
 
@@ -48,14 +50,17 @@ const upload = multer({
     const extAllowed =
       file.fieldname === 'modeloRGeral'
         ? lower.endsWith('.xlsx') || lower.endsWith('.xlsm') || lower.endsWith('.xls')
-        : lower.endsWith('.xlsx') || lower.endsWith('.xls');
+        : lower.endsWith('.xlsx') ||
+          lower.endsWith('.xlsm') ||
+          lower.endsWith('.xls') ||
+          lower.endsWith('.pdf');
     if (extAllowed || ALLOWED_UPLOAD_MIMES.has(mimeLower)) {
       cb(null, true);
       return;
     }
     cb(
       new Error(
-        `Formato não suportado para "${file.originalname}". Envie uma planilha .xlsx, .xlsm ou .xls.`,
+        `Formato não suportado para "${file.originalname}". Envie um arquivo .xlsx, .xlsm, .xls ou .pdf.`,
       ),
     );
   },
@@ -151,10 +156,17 @@ async function startServer() {
         }
 
         const lowerName = (matrizFile.originalname || '').toLowerCase();
-        if (!lowerName.endsWith('.xlsx') && !lowerName.endsWith('.xls')) {
+        const matrizMime = (matrizFile.mimetype || '').toLowerCase();
+        if (
+          !lowerName.endsWith('.xlsx') &&
+          !lowerName.endsWith('.xlsm') &&
+          !lowerName.endsWith('.xls') &&
+          !lowerName.endsWith('.pdf') &&
+          matrizMime !== 'application/pdf'
+        ) {
           res.status(400).json({
             erro: 'Formato inválido',
-            detalhe: 'Envie uma planilha com extensão .xlsx ou .xls.',
+            detalhe: 'Envie uma planilha (.xlsx, .xlsm ou .xls) ou arquivo .pdf.',
           });
           return;
         }
@@ -166,10 +178,17 @@ async function startServer() {
         ] as const) {
           if (f) {
             const auxLower = (f.originalname || '').toLowerCase();
-            if (!auxLower.endsWith('.xlsx') && !auxLower.endsWith('.xls')) {
+            const auxMime = (f.mimetype || '').toLowerCase();
+            if (
+              !auxLower.endsWith('.xlsx') &&
+              !auxLower.endsWith('.xlsm') &&
+              !auxLower.endsWith('.xls') &&
+              !auxLower.endsWith('.pdf') &&
+              auxMime !== 'application/pdf'
+            ) {
               res.status(400).json({
                 erro: 'Formato inválido',
-                detalhe: `A planilha "${label}" deve ter extensão .xlsx ou .xls.`,
+                detalhe: `O arquivo de "${label}" deve ter extensão .xlsx, .xlsm, .xls ou .pdf.`,
               });
               return;
             }
@@ -200,9 +219,26 @@ async function startServer() {
         if (!matrizFile.buffer || matrizFile.size === 0 || matrizFile.buffer.length === 0) {
           res.status(400).json({
             erro: 'Arquivo vazio',
-            detalhe: 'A planilha enviada não contém dados (0 bytes).',
+            detalhe: 'O arquivo enviado não contém dados (0 bytes).',
           });
           return;
+        }
+
+        for (const [label, f] of [
+          ['Consistencia', consistenciaFile],
+          ['Nosb', nosbFile],
+          ['Fotos', fotosFile],
+          ['Planilha Filtros', planilha3File],
+          ['Planilha Modelo RGeral', modeloRGeralFile],
+        ] as const) {
+          if (f && (!f.buffer || f.size === 0 || f.buffer.length === 0)) {
+            const isPdf = (f.originalname || '').toLowerCase().endsWith('.pdf');
+            res.status(400).json({
+              erro: isPdf ? 'Falha ao converter o PDF' : 'Arquivo vazio',
+              detalhe: `O arquivo enviado em "${label}" está vazio (0 bytes).`,
+            });
+            return;
+          }
         }
 
         let allowedLeituristas: string[] | undefined;
@@ -229,9 +265,13 @@ async function startServer() {
           {
             allowedLeituristas,
             populatePlanilha3FromStage2,
+            matrizFileName: matrizFile.originalname ?? null,
             consistenciaBuffer: consistenciaFile?.buffer ?? null,
+            consistenciaFileName: consistenciaFile?.originalname ?? null,
             nosbBuffer: nosbFile?.buffer ?? null,
+            nosbFileName: nosbFile?.originalname ?? null,
             fotosBuffer: fotosFile?.buffer ?? null,
+            fotosFileName: fotosFile?.originalname ?? null,
             modeloRGeralBuffer: modeloRGeralFile?.buffer ?? null,
             modeloRGeralFileName: modeloRGeralFile?.originalname ?? null,
           },
@@ -260,6 +300,13 @@ async function startServer() {
       } catch (err) {
         console.error('Erro em /api/process:', err);
         if (res.headersSent) return;
+        if (err instanceof PdfConversionError) {
+          res.status(400).json({
+            erro: 'Falha ao converter o PDF',
+            detalhe: err.message,
+          });
+          return;
+        }
         if (err instanceof CemigValidationError) {
           res.status(400).json({
             erro: err.code === 'CORRUPT_FILE' ? 'Arquivo corrompido' : err.message,
