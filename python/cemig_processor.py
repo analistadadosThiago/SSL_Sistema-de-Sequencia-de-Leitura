@@ -2765,8 +2765,10 @@ def _set_xml_attr(attrs: str, name: str, value: str) -> str:
 def _patch_xlsm_zip_rgeral(
     modelo_bytes: bytes,
     records: list[dict[str, Any]],
-) -> tuple[bytes, bool, list[str], list[str], int, int, bool]:
+    controle_horario: Optional[list[dict[str, str]]] = None,
+) -> tuple[bytes, bool, bool, str, list[str], list[str], int, int, bool, list[dict[str, str]]]:
     text_preserving_cols = {1, 2, 3, 4, 5, 9, 10, 11, 19}
+    hr_rows = controle_horario if controle_horario is not None else build_controle_horario_rows(records)
     with zipfile.ZipFile(io.BytesIO(modelo_bytes), "r") as zin:
         entries = {name: zin.read(name) for name in zin.namelist()}
 
@@ -2789,21 +2791,31 @@ def _patch_xlsm_zip_rgeral(
     original_sheets: list[str] = []
     sheet_path: Optional[str] = None
     target_sheet_id: Optional[str] = None
+    hr_sheet_path: Optional[str] = None
+    hr_sheet_id: Optional[str] = None
+    hr_sheet_name = "Hr"
     max_sid = 0
     for m in re.finditer(r"<sheet\b([^>]*?)/?>", wb_xml):
         attrs = m.group(1)
         name_m = re.search(r'\bname="([^"]*)"', attrs)
         sid_m = re.search(r'\bsheetId="(\d+)"', attrs)
         rid_m = re.search(r'\br:id="([^"]*)"', attrs)
-        if name_m and name_m.group(1):
-            original_sheets.append(name_m.group(1))
+        s_name = name_m.group(1) if name_m else ""
+        if s_name:
+            original_sheets.append(s_name)
         if sid_m:
             max_sid = max(max_sid, int(sid_m.group(1)))
-        if name_m and name_m.group(1) == "RGeral" and rid_m:
+        if s_name == "RGeral" and rid_m:
             tgt = rel_map.get(rid_m.group(1), "").lstrip("/")
             sheet_path = tgt if tgt.startswith("xl/") else f"xl/{tgt}"
             if sid_m:
                 target_sheet_id = sid_m.group(1)
+        if (s_name == "Hr" or s_name.strip().lower() == "hr") and rid_m and (hr_sheet_path is None or s_name == "Hr"):
+            tgt = rel_map.get(rid_m.group(1), "").lstrip("/")
+            hr_sheet_path = tgt if tgt.startswith("xl/") else f"xl/{tgt}"
+            hr_sheet_name = s_name
+            if sid_m:
+                hr_sheet_id = sid_m.group(1)
 
     sheet_found = bool(sheet_path and sheet_path in entries)
     if sheet_found and sheet_path:
@@ -2816,9 +2828,11 @@ def _patch_xlsm_zip_rgeral(
         while f"rId{k}" in rel_map:
             k += 1
         next_rid = f"rId{k}"
-        next_sid = str(max_sid + 1)
+        max_sid += 1
+        next_sid = str(max_sid)
         target_sheet_id = next_sid
         sheet_path = f"xl/worksheets/sheet{n}.xml"
+        rel_map[next_rid] = f"worksheets/sheet{n}.xml"
         wb_xml = wb_xml.replace("</sheets>", f'<sheet name="RGeral" sheetId="{next_sid}" r:id="{next_rid}"/></sheets>')
         rels_xml = rels_xml.replace(
             "</Relationships>",
@@ -2840,6 +2854,7 @@ def _patch_xlsm_zip_rgeral(
             '<pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/>'
             '</sheetView></sheetViews><sheetData/></worksheet>'
         )
+        entries[sheet_path] = sheet_xml.encode("utf-8")
 
     sd_m = re.search(r"(<sheetData\b[^>]*>[\s\S]*?</sheetData>|<sheetData\b[^>]*/>)", sheet_xml)
     if not sd_m:
@@ -2942,8 +2957,193 @@ def _patch_xlsm_zip_rgeral(
         )
     entries[sheet_path] = sheet_xml.encode("utf-8")
 
-    # Remover entradas de calcChain apenas para células sobrescritas em RGeral (A3:T...)
-    if "xl/calcChain.xml" in entries and target_sheet_id:
+    # Helper para aplicar negrito/texto em xl/styles.xml quando necessário para aba Hr
+    bold_hr_header_s: Optional[str] = None
+    plain_hr_text_s: Optional[str] = None
+    if "xl/styles.xml" in entries:
+        styles_xml = entries["xl/styles.xml"].decode("utf-8")
+        xfs_m = re.search(r"(<cellXfs\b([^>]*)>)([\s\S]*?)(<\/cellXfs>)", styles_xml)
+        fonts_m = re.search(r"(<fonts\b([^>]*)>)([\s\S]*?)(<\/fonts>)", styles_xml)
+        if xfs_m:
+            xf_list = [xm.group(0) for xm in re.finditer(r"<xf\b[^>]*?(?:\/>|>[\s\S]*?<\/xf>)", xfs_m.group(3))]
+            font_list = (
+                [fm.group(0) for fm in re.finditer(r"<font\b[^>]*?(?:\/>|>[\s\S]*?<\/font>)", fonts_m.group(3))]
+                if fonts_m
+                else []
+            )
+            styles_dirty = False
+            fonts_dirty = False
+            for idx, xf_item in enumerate(xf_list):
+                if re.search(r'\bnumFmtId="49"', xf_item) and re.search(r'\bfontId="0"', xf_item):
+                    plain_hr_text_s = str(idx)
+                    break
+            if plain_hr_text_s is None:
+                plain_hr_text_s = str(len(xf_list))
+                xf_list.append('<xf numFmtId="49" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>')
+                styles_dirty = True
+
+            if font_list:
+                src_font = font_list[0]
+                if re.search(r"<b(?:\s|\/|>)", src_font):
+                    bold_font_id = "0"
+                else:
+                    bold_font_xml = (
+                        "<font><b/></font>"
+                        if src_font.startswith("<font/>")
+                        else re.sub(r"^<font(\b[^>]*)>", r"<font\1><b/>", src_font, count=1)
+                    )
+                    bold_font_id = str(len(font_list))
+                    font_list.append(bold_font_xml)
+                    fonts_dirty = True
+                bold_hr_header_s = str(len(xf_list))
+                xf_list.append(
+                    f'<xf numFmtId="49" fontId="{bold_font_id}" fillId="0" borderId="0" xfId="0" applyFont="1" applyNumberFormat="1"/>'
+                )
+                styles_dirty = True
+
+            if styles_dirty or fonts_dirty:
+                if styles_dirty:
+                    new_xfs_attrs = _set_xml_attr(xfs_m.group(2), "count", str(len(xf_list))).strip()
+                    styles_xml = re.sub(
+                        r"<cellXfs\b[^>]*>[\s\S]*?</cellXfs>",
+                        f"<cellXfs {new_xfs_attrs}>{''.join(xf_list)}</cellXfs>",
+                        styles_xml,
+                        count=1,
+                    )
+                if fonts_dirty and fonts_m:
+                    new_fonts_attrs = _set_xml_attr(fonts_m.group(2), "count", str(len(font_list))).strip()
+                    styles_xml = re.sub(
+                        r"<fonts\b[^>]*>[\s\S]*?</fonts>",
+                        f"<fonts {new_fonts_attrs}>{''.join(font_list)}</fonts>",
+                        styles_xml,
+                        count=1,
+                    )
+                entries["xl/styles.xml"] = styles_xml.encode("utf-8")
+
+    # Nova rotina adicional: copiar "Controle Horario" para aba "Hr" a partir da linha 6
+    hr_sheet_found = bool(hr_sheet_path and hr_sheet_path in entries)
+    if hr_sheet_found and hr_sheet_path:
+        hr_sheet_xml = entries[hr_sheet_path].decode("utf-8")
+    else:
+        n = 1
+        while f"xl/worksheets/sheet{n}.xml" in entries:
+            n += 1
+        k = 1
+        while f"rId{k}" in rel_map:
+            k += 1
+        next_rid = f"rId{k}"
+        max_sid += 1
+        next_sid = str(max_sid)
+        hr_sheet_id = next_sid
+        hr_sheet_path = f"xl/worksheets/sheet{n}.xml"
+        hr_sheet_name = "Hr"
+        rel_map[next_rid] = f"worksheets/sheet{n}.xml"
+        wb_xml = wb_xml.replace("</sheets>", f'<sheet name="Hr" sheetId="{next_sid}" r:id="{next_rid}"/></sheets>')
+        rels_xml = entries["xl/_rels/workbook.xml.rels"].decode("utf-8").replace(
+            "</Relationships>",
+            f'<Relationship Id="{next_rid}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet{n}.xml"/></Relationships>',
+        )
+        ct_xml = entries["[Content_Types].xml"].decode("utf-8")
+        if f'PartName="/{hr_sheet_path}"' not in ct_xml:
+            ct_xml = ct_xml.replace(
+                "</Types>",
+                f'<Override PartName="/{hr_sheet_path}" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>',
+            )
+        entries["xl/_rels/workbook.xml.rels"] = rels_xml.encode("utf-8")
+        entries["[Content_Types].xml"] = ct_xml.encode("utf-8")
+
+        max_lens = [len(h) for h in CONTROLE_HORARIO_HEADERS]
+        for ch in hr_rows:
+            vals = [ch["matricula"], ch["data"], ch["hora_inicial"], ch["hora_final"], ch["tempo_servico"]]
+            for i_c, v in enumerate(vals):
+                max_lens[i_c] = max(max_lens[i_c], len(str(v or "")))
+        cols_xml = "".join(
+            f'<col min="{i_c + 1}" max="{i_c + 1}" width="{min(max(ln + 5, 14), 40)}" customWidth="1"/>'
+            for i_c, ln in enumerate(max_lens)
+        )
+        hr_sheet_xml = (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+            'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+            '<dimension ref="A1:E5"/>'
+            '<sheetViews><sheetView workbookViewId="0"/></sheetViews>'
+            '<sheetFormatPr defaultRowHeight="15"/>'
+            f'<cols>{cols_xml}</cols><sheetData/></worksheet>'
+        )
+
+    hr_sd_m = re.search(r"(<sheetData\b[^>]*>[\s\S]*?</sheetData>|<sheetData\b[^>]*/>)", hr_sheet_xml)
+    if not hr_sd_m:
+        raise CemigValidationError("Tag <sheetData> não encontrada na aba Hr.")
+
+    hr_existing_rows: dict[int, str] = {}
+    for rm in re.finditer(r"<row\b([^>]*?)(?:/>|>[\s\S]*?</row>)", hr_sd_m.group(0)):
+        r_m = re.search(r'\br="(\d+)"', rm.group(1))
+        if r_m:
+            hr_existing_rows[int(r_m.group(1))] = rm.group(0)
+
+    hr_rebuilt: list[str] = []
+    hr_max_row_written = 5
+    hr_max_col_used = len(CONTROLE_HORARIO_HEADERS)
+
+    if hr_sheet_found:
+        for r_num in sorted(r for r in hr_existing_rows if r < 6):
+            hr_rebuilt.append(hr_existing_rows[r_num])
+            hr_max_row_written = max(hr_max_row_written, r_num)
+            for c_idx in _extract_row_cells(hr_existing_rows[r_num]):
+                hr_max_col_used = max(hr_max_col_used, c_idx)
+    else:
+        hr_hdr_cells: list[str] = []
+        for c_idx, h_name in enumerate(CONTROLE_HORARIO_HEADERS, start=1):
+            ref = f"{get_column_letter(c_idx)}5"
+            s_attr = f' s="{bold_hr_header_s}"' if bold_hr_header_s is not None else ""
+            hr_hdr_cells.append(f'<c r="{ref}"{s_attr} t="inlineStr"><is><t>{xml_escape(h_name)}</t></is></c>')
+        hr_rebuilt.append(f'<row r="5" spans="1:5">{"".join(hr_hdr_cells)}</row>')
+
+    for idx_ch, ch in enumerate(hr_rows, start=6):
+        hr_max_row_written = idx_ch
+        row_vals = [ch["matricula"], ch["data"], ch["hora_inicial"], ch["hora_final"], ch["tempo_servico"]]
+        prev_cells = _extract_row_cells(hr_existing_rows[idx_ch]) if idx_ch in hr_existing_rows else {}
+        cells_xml = []
+        for c_idx, val in enumerate(row_vals, start=1):
+            ref = f"{get_column_letter(c_idx)}{idx_ch}"
+            orig_s = prev_cells.get(c_idx, (None, ""))[0]
+            use_s = orig_s if orig_s is not None else plain_hr_text_s
+            s_attr = f' s="{use_s}"' if use_s is not None else ""
+            sval = str(val or "")
+            if sval != "":
+                cells_xml.append(
+                    f'<c r="{ref}"{s_attr} t="inlineStr"><is><t xml:space="preserve">{xml_escape(sval)}</t></is></c>'
+                )
+            elif orig_s is not None:
+                cells_xml.append(f'<c r="{ref}"{s_attr}/>')
+        for c_idx in sorted(prev_cells):
+            if c_idx > len(CONTROLE_HORARIO_HEADERS):
+                hr_max_col_used = max(hr_max_col_used, c_idx)
+                cells_xml.append(prev_cells[c_idx][1])
+        hr_rebuilt.append(f'<row r="{idx_ch}" spans="1:5">{"".join(cells_xml)}</row>')
+
+    for r_num in sorted(r for r in hr_existing_rows if r >= 6 + len(hr_rows)):
+        prev_cells = _extract_row_cells(hr_existing_rows[r_num])
+        extra = [(c, prev_cells[c][1]) for c in sorted(prev_cells) if c > len(CONTROLE_HORARIO_HEADERS)]
+        if extra:
+            hr_max_row_written = max(hr_max_row_written, r_num)
+            hr_max_col_used = max(hr_max_col_used, extra[-1][0])
+            hr_rebuilt.append(f'<row r="{r_num}">{"".join(x[1] for x in extra)}</row>')
+
+    new_hr_sd = f'<sheetData>{"".join(hr_rebuilt)}</sheetData>'
+    hr_sheet_xml = hr_sheet_xml[: hr_sd_m.start()] + new_hr_sd + hr_sheet_xml[hr_sd_m.end() :]
+    new_hr_dim = f"A1:{get_column_letter(hr_max_col_used)}{max(hr_max_row_written, 6)}"
+    if re.search(r"<dimension\b[^>]*/>", hr_sheet_xml):
+        hr_sheet_xml = re.sub(
+            r"<dimension\b([^>]*?)/>",
+            lambda dm: f'<dimension {_set_xml_attr(dm.group(1), "ref", new_hr_dim).strip()}/>',
+            hr_sheet_xml,
+            count=1,
+        )
+    entries[hr_sheet_path] = hr_sheet_xml.encode("utf-8")
+
+    # Remover entradas de calcChain apenas para células sobrescritas em RGeral (A3:T...) e Hr (A6:E...)
+    if "xl/calcChain.xml" in entries and (target_sheet_id or hr_sheet_id):
         cc_xml = entries["xl/calcChain.xml"].decode("utf-8")
         changed_cc = False
 
@@ -2952,10 +3152,13 @@ def _patch_xlsm_zip_rgeral(
             attrs = match.group(1)
             i_m = re.search(r'\bi="([^"]*)"', attrs)
             r_m = re.search(r'\br="([A-Za-z]+)(\d+)"', attrs)
-            if i_m and r_m and i_m.group(1) == target_sheet_id:
+            if i_m and r_m:
                 c_idx = openpyxl.utils.column_index_from_string(r_m.group(1).upper())
                 r_idx = int(r_m.group(2))
-                if r_idx >= 3 and c_idx <= 20:
+                if target_sheet_id and i_m.group(1) == target_sheet_id and r_idx >= 3 and c_idx <= 20:
+                    changed_cc = True
+                    return ""
+                if hr_sheet_id and i_m.group(1) == hr_sheet_id and r_idx >= 6 and c_idx <= 5:
                     changed_cc = True
                     return ""
             return match.group(0)
@@ -3014,11 +3217,14 @@ def _patch_xlsm_zip_rgeral(
     return (
         out_stream.getvalue(),
         sheet_found,
+        hr_sheet_found,
+        hr_sheet_name,
         list(RELATORIO_GERAL_HEADERS),
         original_sheets,
         input_pivot_count,
         input_chart_count,
         input_has_vba,
+        hr_rows,
     )
 
 
@@ -3026,6 +3232,7 @@ def fill_relatorio_geral_template_bytes(
     modelo_bytes: bytes,
     records: list[dict[str, Any]],
     modelo_filename: str = "Relatorio Geral.xlsx",
+    controle_horario: Optional[list[dict[str, str]]] = None,
 ) -> bytes:
     is_xlsm = modelo_filename.lower().endswith(".xlsm")
     ext_label = ".xlsm" if is_xlsm else ".xlsx"
@@ -3035,12 +3242,15 @@ def fill_relatorio_geral_template_bytes(
     (
         out_bytes,
         sheet_found,
+        hr_sheet_found,
+        hr_sheet_name,
         hdrs,
         original_sheets,
         input_pivot_count,
         input_chart_count,
         input_has_vba,
-    ) = _patch_xlsm_zip_rgeral(modelo_bytes, records)
+        hr_rows,
+    ) = _patch_xlsm_zip_rgeral(modelo_bytes, records, controle_horario)
 
     print(f"[RGeral] Abas do modelo original: {original_sheets}")
     print(f"[RGeral] Aba 'RGeral' encontrada: {'sim' if sheet_found else 'não'}")
@@ -3049,6 +3259,9 @@ def fill_relatorio_geral_template_bytes(
     print(f"[RGeral] Dados colados como VALORES (não fórmulas): {len(records)} linhas x 20 colunas")
     if records:
         print(f"[RGeral] Dados colados a partir de A3 até T{2 + len(records)}")
+    print(f"[Hr] Aba 'Hr' encontrada: {'sim' if hr_sheet_found else 'não'}")
+    print(f"[Hr] Linhas copiadas do Controle Horário (a partir da linha 2): {len(hr_rows)}")
+    print(f"[Hr] Dados colados a partir da linha 6 da aba 'Hr' até a linha {len(hr_rows) + 5}")
     print(f"[RGeral] Arquivo gerado: {out_name}, {len(out_bytes)} bytes (modelo enviado: {len(modelo_bytes)} bytes)")
 
     try:
@@ -3085,6 +3298,10 @@ def fill_relatorio_geral_template_bytes(
             chk_wb.close()
             print("[ERRO] Aba RGeral perdida na gravação")
             raise RuntimeError("Aba RGeral ausente ao reabrir arquivo gerado.")
+        if hr_sheet_name not in final_sheets:
+            chk_wb.close()
+            print(f"[ERRO] Aba {hr_sheet_name} perdida na gravação")
+            raise RuntimeError(f"Aba {hr_sheet_name} ausente ao reabrir arquivo gerado.")
         ws_chk = chk_wb["RGeral"]
         for r_idx, row_vals in enumerate(
             ws_chk.iter_rows(min_row=3, max_row=2 + min(len(records), 50), min_col=1, max_col=20, values_only=True),
@@ -3096,6 +3313,20 @@ def fill_relatorio_geral_template_bytes(
                     raise RuntimeError(
                         f"Célula {get_column_letter(c_idx)}{r_idx} em RGeral contém fórmula ({cell_val}) em vez de valor estático."
                     )
+        ws_hr_chk = chk_wb[hr_sheet_name]
+        actual_hr_rows = 0
+        for row_vals in ws_hr_chk.iter_rows(min_row=6, min_col=1, max_col=5, values_only=True):
+            if any(str(v or "").strip() != "" for v in row_vals):
+                actual_hr_rows += 1
+        hr_match = actual_hr_rows == len(hr_rows)
+        print(
+            f"[Hr] Verificação pós-gravação: aba '{hr_sheet_name}' tem {actual_hr_rows} linhas de dados a partir da linha 6. Match com Controle Horário (linhas 2 a {len(hr_rows) + 1}): {'sim' if hr_match else 'não'}"
+        )
+        if not hr_match:
+            chk_wb.close()
+            raise RuntimeError(
+                f"Contagem de linhas da aba '{hr_sheet_name}' ({actual_hr_rows}) difere do Controle Horário ({len(hr_rows)})."
+            )
         chk_wb.close()
         print("[RGeral] Reabertura pós-gravação: sucesso")
     except Exception as exc:

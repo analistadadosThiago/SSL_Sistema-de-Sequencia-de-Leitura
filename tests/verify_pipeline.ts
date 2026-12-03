@@ -768,14 +768,36 @@ async function runTests() {
   await filledWb.xlsx.load(new Uint8Array(auxWithTplRes.relatorioGeralBuffer).buffer);
   assert.deepEqual(
     filledWb.worksheets.map((w) => w.name),
-    ['Resumo', 'RGeral'],
-    'Outras abas do modelo (Resumo) devem ser preservadas',
+    ['Resumo', 'RGeral', 'Hr'],
+    'Outras abas do modelo (Resumo) devem ser preservadas e aba Hr criada automaticamente',
   );
   assert.equal(
     (filledWb.getWorksheet('Resumo')!.getCell('B1').value as { formula?: string })?.formula,
     'COUNTA(RGeral!B3:B5000)',
     'Fórmulas em outras abas do modelo devem ser preservadas',
   );
+
+  // Verificar aba Hr criada automaticamente: cabeçalho simples na linha 5, dados (linha 2+ do Controle Horário) a partir da linha 6
+  const mainWithTplWb = new ExcelJS.Workbook();
+  await mainWithTplWb.xlsx.load(new Uint8Array(auxWithTplRes.outputBuffer).buffer);
+  const wsMainCh13 = mainWithTplWb.getWorksheet('Controle Horario')!;
+  const wsAutoHr = filledWb.getWorksheet('Hr')!;
+  assert.ok(wsAutoHr, 'Aba Hr deve ser criada automaticamente quando ausente no modelo');
+  assert.equal(wsAutoHr.hasMerges, false, 'Aba Hr criada automaticamente não deve ter mesclagens');
+  const autoHrHdr = Array.from({ length: 5 }, (_, idx) => wsAutoHr.getRow(5).getCell(idx + 1).value);
+  assert.deepEqual(autoHrHdr, ['Matricula', 'Data', 'Hora inicial', 'Hora Final', 'Tempo de Serviço']);
+  for (let c = 1; c <= 5; c++) {
+    assert.equal(wsAutoHr.getRow(5).getCell(c).font?.bold, true, `Cabeçalho Hr col ${c} em negrito`);
+    assert.ok((wsAutoHr.getColumn(c).width ?? 0) >= 14, `Largura autofit na col ${c} da aba Hr`);
+  }
+  const mainChRowCount13 = wsMainCh13.actualRowCount - 1;
+  assert.equal(wsAutoHr.rowCount - 5, mainChRowCount13, 'Hr deve ir da linha 6 até 5 + N');
+  assert.equal(wsAutoHr.actualRowCount - 1, mainChRowCount13, 'Hr deve ter exatamente a mesma quantidade de linhas do Controle Horario');
+  for (let i = 0; i < mainChRowCount13; i++) {
+    const chVals = Array.from({ length: 5 }, (_, c) => wsMainCh13.getRow(2 + i).getCell(c + 1).value);
+    const hrVals = Array.from({ length: 5 }, (_, c) => wsAutoHr.getRow(6 + i).getCell(c + 1).value);
+    assert.deepEqual(hrVals, chVals, `Linha ${6 + i} da aba Hr deve coincidir 100% com Controle Horario linha ${2 + i}`);
+  }
 
   const wsRGeral = filledWb.getWorksheet('RGeral')!;
   const rgHeadersActual = Array.from({ length: 20 }, (_, idx) =>
@@ -836,6 +858,13 @@ async function runTests() {
     [...RELATORIO_GERAL_HEADERS],
   );
   assert.ok(String(autoWsRG.getRow(3).getCell(2).value ?? '').trim() !== '', 'Dados iniciam em A3 mesmo quando aba é criada');
+  const autoWsHrBoth = autoSheetWb.getWorksheet('Hr');
+  assert.ok(autoWsHrBoth, 'Aba Hr deve ser criada automaticamente junto com RGeral quando ambas estiverem ausentes');
+  assert.deepEqual(
+    Array.from({ length: 5 }, (_, i) => String(autoWsHrBoth.getRow(5).getCell(i + 1).value ?? '')),
+    ['Matricula', 'Data', 'Hora inicial', 'Hora Final', 'Tempo de Serviço'],
+  );
+  assert.ok(String(autoWsHrBoth.getRow(6).getCell(1).value ?? '').trim() !== '', 'Dados do Controle Horário (linha 2+) iniciam na linha 6 da aba Hr');
 
   console.log('14. Testando Planilha Modelo .XLSM e .XLSX multi-abas (Resumo, Dashboard, PivotTable, Gráfico, fullCalcOnLoad, valores estáticos em A3)...');
   // Construir um .xlsm multi-abas a partir de um .xlsx base adicionando xl/vbaProject.bin, PivotTable, PivotCache e Gráfico
@@ -944,7 +973,7 @@ async function runTests() {
 
   // Reabrir com SheetJS (bookVBA: true) e conferir abas, fórmulas dependentes e valores estáticos a partir de A3
   const xlsmParsed = XLSX.read(xlsmRes.relatorioGeralBuffer, { type: 'buffer', bookVBA: true });
-  assert.deepEqual(xlsmParsed.SheetNames, ['Resumo', 'Dashboard', 'RGeral'], 'Todas as abas originais devem permanecer na ordem exata');
+  assert.deepEqual(xlsmParsed.SheetNames, ['Resumo', 'Dashboard', 'RGeral', 'Hr'], 'Todas as abas originais devem permanecer na ordem exata com Hr adicionada');
   assert.equal(xlsmParsed.Sheets['Resumo']['A1']?.f, 'COUNTA(RGeral!B3:B5000)');
   assert.equal(xlsmParsed.Sheets['Resumo']['B1']?.f, 'SUM(RGeral!O3:O5000)');
   assert.equal(xlsmParsed.Sheets['Dashboard']['B1']?.f, 'COUNTIF(RGeral!G:G,"Urbano")');
@@ -994,13 +1023,110 @@ async function runTests() {
   );
   assert.ok((await outXlsxZip.file('xl/workbook.xml')!.async('string')).includes('fullCalcOnLoad="1"'));
   const xlsxMultiParsed = XLSX.read(xlsxMultiRes.relatorioGeralBuffer, { type: 'buffer' });
-  assert.deepEqual(xlsxMultiParsed.SheetNames, ['Resumo', 'Dashboard', 'RGeral']);
+  assert.deepEqual(xlsxMultiParsed.SheetNames, ['Resumo', 'Dashboard', 'RGeral', 'Hr']);
   assert.equal(xlsxMultiParsed.Sheets['Dashboard']['B1']?.f, 'COUNTIF(RGeral!G:G,"Urbano")');
   assert.equal(xlsxMultiParsed.Sheets['RGeral'][`O${carlosXlsmRowNum}`]?.f, undefined);
   assert.equal(xlsxMultiParsed.Sheets['RGeral'][`S${carlosXlsmRowNum}`]?.f, undefined);
   assert.equal(xlsxMultiParsed.Sheets['RGeral'][`T${carlosXlsmRowNum}`]?.f, undefined);
 
-  console.log('✅ Todos os testes (Planilha Modelo .xlsm/.xlsx multi-abas + PivotTables + Gráficos + fórmulas dependentes + valores estáticos em A3) passaram!');
+  // 14b. Modelo .xlsm QUE JÁ POSSUI a aba "Hr" (linhas 1..5 preservadas + dados antigos a partir da linha 6 sobrescritos/limpos)
+  const hrModelWb = new ExcelJS.Workbook();
+  const hrModelResumo = hrModelWb.addWorksheet('Resumo');
+  hrModelResumo.getCell('A1').value = { formula: 'COUNTA(RGeral!B3:B5000)', result: 0 };
+  const hrModelRG = hrModelWb.addWorksheet('RGeral');
+  RELATORIO_GERAL_HEADERS.forEach((h, i) => {
+    hrModelRG.getRow(1).getCell(i + 1).value = h;
+  });
+  const hrModelHr = hrModelWb.addWorksheet('Hr');
+  hrModelHr.getRow(1).getCell(1).value = 'RELATÓRIO DE CONTROLE HORÁRIO';
+  hrModelHr.getRow(4).getCell(1).value = 'MANTIDO ACIMA DA LINHA 6';
+  CONTROLE_HORARIO_HEADERS.forEach((h, i) => {
+    const hc = hrModelHr.getRow(5).getCell(i + 1);
+    hc.value = h;
+    hc.font = { bold: true, color: { argb: 'FFFFFFFF' } };
+    hc.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1E3A8A' } };
+  });
+  for (let r = 6; r <= 20; r++) {
+    hrModelHr.getRow(r).getCell(1).value = `OLD_MATR_${r}`;
+    hrModelHr.getRow(r).getCell(2).value = '01/01/2020';
+    hrModelHr.getRow(r).getCell(3).value = '00:00';
+    hrModelHr.getRow(r).getCell(4).value = '00:00';
+    hrModelHr.getRow(r).getCell(5).value = '00:00';
+  }
+  const hrModelBaseBuf = Buffer.from(await hrModelWb.xlsx.writeBuffer());
+  const hrModelZip = await JSZip.loadAsync(hrModelBaseBuf);
+  hrModelZip.file('xl/vbaProject.bin', fakeVbaPayload);
+  let hrWbRels = await hrModelZip.file('xl/_rels/workbook.xml.rels')!.async('string');
+  hrWbRels = hrWbRels.replace(
+    '</Relationships>',
+    '<Relationship Id="rId99" Type="http://schemas.microsoft.com/office/2006/relationships/vbaProject" Target="vbaProject.bin"/></Relationships>',
+  );
+  hrModelZip.file('xl/_rels/workbook.xml.rels', hrWbRels);
+  let hrCtXml = await hrModelZip.file('[Content_Types].xml')!.async('string');
+  hrCtXml = hrCtXml
+    .replace(
+      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml',
+      'application/vnd.ms-excel.sheet.macroEnabled.main+xml',
+    )
+    .replace(
+      '</Types>',
+      '<Override PartName="/xl/vbaProject.bin" ContentType="application/vnd.ms-office.vbaProject"/></Types>',
+    );
+  hrModelZip.file('[Content_Types].xml', hrCtXml);
+  const hrModelXlsmBuf = await hrModelZip.generateAsync({ type: 'nodebuffer' });
+
+  const hrExistingRes = await processCemigWorkbook(leituraBuf, null, {
+    consistenciaBuffer: consBuf,
+    nosbBuffer: nosbBuf,
+    fotosBuffer: fotosBuf,
+    modeloRGeralBuffer: hrModelXlsmBuf,
+    modeloRGeralFileName: 'Relatorio_Com_Hr.xlsm',
+  });
+  assert.equal(hrExistingRes.relatorioGeralFileName, 'Relatorio Geral.xlsm');
+  assert.ok(hrExistingRes.relatorioGeralBuffer);
+
+  const hrOutMainWb = new ExcelJS.Workbook();
+  await hrOutMainWb.xlsx.load(new Uint8Array(hrExistingRes.outputBuffer).buffer);
+  const hrOutMainCh = hrOutMainWb.getWorksheet('Controle Horario')!;
+
+  const hrOutGeralWb = new ExcelJS.Workbook();
+  await hrOutGeralWb.xlsx.load(new Uint8Array(hrExistingRes.relatorioGeralBuffer).buffer);
+  assert.deepEqual(
+    hrOutGeralWb.worksheets.map((w) => w.name),
+    ['Resumo', 'RGeral', 'Hr'],
+    'Abas originais incluindo Hr devem manter ordem exata sem duplicar Hr',
+  );
+  const hrWsOut = hrOutGeralWb.getWorksheet('Hr')!;
+  assert.equal(hrWsOut.getRow(1).getCell(1).value, 'RELATÓRIO DE CONTROLE HORÁRIO', 'Linha 1 da aba Hr preservada');
+  assert.equal(hrWsOut.getRow(4).getCell(1).value, 'MANTIDO ACIMA DA LINHA 6', 'Linha 4 da aba Hr preservada');
+  assert.deepEqual(
+    Array.from({ length: 5 }, (_, c) => hrWsOut.getRow(5).getCell(c + 1).value),
+    ['Matricula', 'Data', 'Hora inicial', 'Hora Final', 'Tempo de Serviço'],
+    'Linha 5 pré-formatada da aba Hr NÃO deve ser sobrescrita',
+  );
+  assert.equal(hrWsOut.getRow(5).getCell(1).fill?.type, 'pattern', 'Formatação do cabeçalho da linha 5 da aba Hr preservada');
+  const expectedChRowsCount = hrOutMainCh.actualRowCount - 1;
+  for (let i = 0; i < expectedChRowsCount; i++) {
+    const expectedRow = Array.from({ length: 5 }, (_, c) => hrOutMainCh.getRow(2 + i).getCell(c + 1).value);
+    const actualRow = Array.from({ length: 5 }, (_, c) => hrWsOut.getRow(6 + i).getCell(c + 1).value);
+    assert.deepEqual(actualRow, expectedRow, `Linha ${6 + i} de Hr deve bater com Controle Horario linha ${2 + i}`);
+  }
+  for (let r = 6 + expectedChRowsCount; r <= 20; r++) {
+    assert.equal(hrWsOut.getRow(r).getCell(1).value, null, `Linha excedente ${r} de processamento anterior deve ser limpa em Hr`);
+  }
+  // Verificar que RGeral continua preenchida a partir da linha 3 normalmente
+  assert.ok(
+    String(hrOutGeralWb.getWorksheet('RGeral')!.getRow(3).getCell(2).value ?? '').trim() !== '',
+    'RGeral deve continuar preenchida a partir de A3 quando Hr é preenchida',
+  );
+  const hrOutZipCheck = await JSZip.loadAsync(hrExistingRes.relatorioGeralBuffer);
+  assert.deepEqual(
+    await hrOutZipCheck.file('xl/vbaProject.bin')!.async('nodebuffer'),
+    fakeVbaPayload,
+    'Macros vbaProject.bin preservadas ao atualizar Hr e RGeral',
+  );
+
+  console.log('✅ Todos os testes (Planilha Modelo .xlsm/.xlsx multi-abas + RGeral A3 + Aba Hr linha 6 + PivotTables + Gráficos + Macros) passaram!');
 
   console.log('15. Testando importação via PDF (Matriz 010.xlsx, Consistencia/Nosb/Fotos VBA, PDF errado e PDF escaneado)...');
 

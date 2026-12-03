@@ -2708,6 +2708,7 @@ async function fillRelatorioGeralTemplateWorkbook(
   modeloBuffer: Buffer,
   modeloFileName: string | null | undefined,
   records: NormalizedRecord[],
+  controleHorario: ControleHorarioRow[],
 ): Promise<{ buffer: Buffer; fileName: string }> {
   let effectiveBuffer = modeloBuffer;
   let effectiveName = modeloFileName || 'Relatorio Geral.xlsx';
@@ -2750,6 +2751,7 @@ async function fillRelatorioGeralTemplateWorkbook(
         consistencia: rec.consistencia,
       };
     }),
+    hrRows: controleHorario,
   });
 }
 
@@ -3124,6 +3126,7 @@ async function buildOutputWorkbookAndResult(params: {
           modeloRGeralBuffer,
           modeloRGeralFileName,
           records,
+          controleHorario,
         )
       : null;
   const relatorioGeralBuffer = relatorioGeralResult?.buffer ?? null;
