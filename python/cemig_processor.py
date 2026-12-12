@@ -575,7 +575,9 @@ def _format_cell_as_text(cell: openpyxl.cell.Cell) -> str:
     if hasattr(val, "strftime"):
         if "AM/PM" in fmt.upper():
             return val.strftime("%I:%M:%S %p").lstrip("0")
-        return f"{val.month}/{val.day}/{val.year}"
+        if hasattr(val, "year") and hasattr(val, "month") and hasattr(val, "day"):
+            return f"{val.day:02d}/{val.month:02d}/{val.year:04d}"
+        return val.strftime("%H:%M:%S")
     if isinstance(val, float) and val.is_integer():
         return str(int(val))
     return str(val)
@@ -742,56 +744,53 @@ def _extract_date_pattern(raw: str) -> str:
     return ""
 
 
-def _detect_prefer_mdy(raw_dates: list[str], is_pdf_source: bool = False) -> bool:
-    if is_pdf_source:
-        return True
-    has_p1_over_12 = False
-    has_p2_over_12 = False
-    for raw in raw_dates:
-        clean = _extract_date_pattern(raw) or raw.strip()
-        m = re.match(r"^(\d{1,2})[/\-.](\d{1,2})[/\-.](\d{2,4})", clean)
-        if not m:
-            continue
-        p1, p2 = int(m.group(1)), int(m.group(2))
-        if p1 > 12:
-            has_p1_over_12 = True
-        if p2 > 12:
-            has_p2_over_12 = True
-    if has_p2_over_12:
-        return True
-    if has_p1_over_12:
+def _is_valid_calendar_date(day: int, month: int, year: int) -> bool:
+    if year < 1900 or year > 2100:
         return False
-    return True
+    try:
+        datetime(year, month, day)
+        return True
+    except ValueError:
+        return False
 
 
-def _format_date_ddmmyyyy(raw: str, prefer_mdy: bool) -> str:
+def _convert_date_smart_ddmmyyyy(raw: str) -> tuple[str, str, bool]:
+    """
+    Retorna (data_formatada, formato_detectado, convertida_de_americano).
+    Regra inteligente (dayfirst=True primeiro):
+      - Se válida em DD/MM/YYYY (ex.: 28/11/2026 ou ambos <= 12 como 11/12/2026) -> mantém brasileiro.
+      - Se falhar em DD/MM/YYYY e for válida em MM/DD/YYYY (ex.: 11/28/2026) -> converte de americano para DD/MM/YYYY.
+      - Se inválida em ambos (ex.: 13/13/2026) -> mantém sem quebrar.
+    """
     trimmed = (raw or "").strip()
     if not trimmed:
-        return ""
+        return "", "vazio", False
     if re.match(r"^\d{5}(\.\d+)?$", trimmed):
         serial = int(float(trimmed))
         if 25000 <= serial <= 80000:
             dt = datetime(1899, 12, 30) + timedelta(days=serial)
-            return f"{dt.day:02d}/{dt.month:02d}/{dt.year}"
+            return f"{dt.day:02d}/{dt.month:02d}/{dt.year:04d}", "brasileiro", False
     m_iso = re.search(r"(\d{4})[/-](\d{1,2})[/-](\d{1,2})", trimmed)
     if m_iso:
-        return f"{int(m_iso.group(3)):02d}/{int(m_iso.group(2)):02d}/{m_iso.group(1)}"
+        y_num, m_num, d_num = int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3))
+        if not _is_valid_calendar_date(d_num, m_num, y_num):
+            return trimmed, "invalido", False
+        return f"{d_num:02d}/{m_num:02d}/{y_num:04d}", "brasileiro", False
     m = re.search(r"(\d{1,2})\s*[/\-.]\s*(\d{1,2})\s*[/\-.]\s*(\d{2,4})", trimmed)
     if not m:
-        return trimmed
+        return trimmed, "invalido", False
     p1, p2 = int(m.group(1)), int(m.group(2))
     yyyy = f"20{m.group(3)}" if len(m.group(3)) == 2 else m.group(3).zfill(4)
-    if p1 > 12 and 1 <= p2 <= 12:
-        day, month = p1, p2
-    elif p2 > 12 and 1 <= p1 <= 12:
-        month, day = p1, p2
-    elif prefer_mdy:
-        month, day = p1, p2
-    else:
-        day, month = p1, p2
-    if not (1 <= month <= 12 and 1 <= day <= 31):
-        return trimmed
-    return f"{day:02d}/{month:02d}/{yyyy}"
+    y_num = int(yyyy)
+    if _is_valid_calendar_date(p1, p2, y_num):
+        return f"{p1:02d}/{p2:02d}/{yyyy}", "brasileiro", False
+    if _is_valid_calendar_date(p2, p1, y_num):
+        return f"{p2:02d}/{p1:02d}/{yyyy}", "americano", True
+    return trimmed, "invalido", False
+
+
+def _format_date_ddmmyyyy(raw: str) -> str:
+    return _convert_date_smart_ddmmyyyy(raw)[0]
 
 
 def _format_hora_hhmm(raw: str) -> str:
@@ -1178,10 +1177,11 @@ def parte_tres_relatorio_final(
                 p3_ab[u] = m
         warnings.append("Tabela completa do tratamento.")
 
-    prefer_mdy = _detect_prefer_mdy([r[src_data] for r in grid[1:] if r[src_data].strip()], is_pdf_source=is_pdf_source)
     first_raw_date = ""
+    first_detected_format = ""
     first_converted_date = ""
-    converted_dates_count = 0
+    american_converted_count = 0
+    brazilian_kept_count = 0
 
     records = []
     for idx, row in enumerate(grid[1:]):
@@ -1196,13 +1196,16 @@ def parte_tres_relatorio_final(
         tipo = classify_tipo_from_rz_ul_lv(rz)
         cod = row[src_cod].strip()
         raw_date_cell = row[src_data].strip()
-        data = _format_date_ddmmyyyy(raw_date_cell, prefer_mdy)
+        data, detected_fmt, converted_from_us = _convert_date_smart_ddmmyyyy(raw_date_cell)
         if raw_date_cell:
             if not first_raw_date:
                 first_raw_date = raw_date_cell
+                first_detected_format = detected_fmt
                 first_converted_date = data
-            if re.match(r"^\d{2}/\d{2}/\d{4}$", data):
-                converted_dates_count += 1
+            if converted_from_us:
+                american_converted_count += 1
+            elif detected_fmt == "brasileiro":
+                brazilian_kept_count += 1
         hora = row[src_hora].strip()
         endereco = row[src_endereco].strip()
         ant_raw = row[src_ant].strip()
@@ -1245,9 +1248,11 @@ def parte_tres_relatorio_final(
         )
 
     records.sort(key=lambda x: x["sort_key"])
-    print(f"[DATA] Primeira data antes da conversão: {first_raw_date or '(vazio)'}")
-    print(f"[DATA] Primeira data após a conversão: {first_converted_date or '(vazio)'}")
-    print(f"[DATA] Total de datas convertidas com sucesso: {converted_dates_count}")
+    print(f"[DATA] Data original lida: {first_raw_date or '(vazio)'}")
+    print(f"[DATA] Formato detectado: {first_detected_format or '(vazio)'}")
+    print(f"[DATA] Data após conversão: {first_converted_date or '(vazio)'}")
+    print(f"[DATA] Total de datas convertidas (americanas): {american_converted_count}")
+    print(f"[DATA] Total de datas mantidas (brasileiras): {brazilian_kept_count}")
     print(f"[DIAG] Etapa 3 concluída: {len(records)} linhas")
     print(f"[DIAG] Tabela final montada: {len(records)} linhas x {len(final_headers)} colunas")
 
@@ -4018,15 +4023,15 @@ def process_leitura_3line_grid(
     if p3_grid is None:
         warnings.append("Tabela completa do tratamento.")
 
-    prefer_mdy = _detect_prefer_mdy([b["raw_data"] for b in blocks if b["raw_data"]], is_pdf_source=is_pdf_source)
-
     empty_endereco = 0
     empty_qtd_dig = 0
     empty_consumidora = 0
     empty_cliente = 0
     first_raw_date = ""
+    first_detected_format = ""
     first_converted_date = ""
-    converted_dates_count = 0
+    american_converted_count = 0
+    brazilian_kept_count = 0
     records: list[dict[str, Any]] = []
 
     for blk in blocks:
@@ -4044,13 +4049,16 @@ def process_leitura_3line_grid(
         matr = p3_ab.get(rz) or blk["leiturista"] or rz
         tipo = classify_tipo_from_rz_ul_lv(rz)
         raw_d = blk["raw_data"].strip()
-        data = _format_date_ddmmyyyy(raw_d, prefer_mdy)
+        data, detected_fmt, converted_from_us = _convert_date_smart_ddmmyyyy(raw_d)
         if raw_d:
             if not first_raw_date:
                 first_raw_date = raw_d
+                first_detected_format = detected_fmt
                 first_converted_date = data
-            if re.match(r"^\d{2}/\d{2}/\d{4}$", data):
-                converted_dates_count += 1
+            if converted_from_us:
+                american_converted_count += 1
+            elif detected_fmt == "brasileiro":
+                brazilian_kept_count += 1
         hora = blk["hora"] or _format_hora_hhmm(blk["aux_full_time"])
         imp = blk["imp_raw"] or "Faturada"
         dig = blk["qtd_dig"] or "N00"
@@ -4089,9 +4097,11 @@ def process_leitura_3line_grid(
             }
         )
 
-    print(f"[DATA] Primeira data antes da conversão: {first_raw_date or '(vazio)'}")
-    print(f"[DATA] Primeira data após a conversão: {first_converted_date or '(vazio)'}")
-    print(f"[DATA] Total de datas convertidas com sucesso: {converted_dates_count}")
+    print(f"[DATA] Data original lida: {first_raw_date or '(vazio)'}")
+    print(f"[DATA] Formato detectado: {first_detected_format or '(vazio)'}")
+    print(f"[DATA] Data após conversão: {first_converted_date or '(vazio)'}")
+    print(f"[DATA] Total de datas convertidas (americanas): {american_converted_count}")
+    print(f"[DATA] Total de datas mantidas (brasileiras): {brazilian_kept_count}")
     print(f"[DIAG] Linhas com Endereço vazio: {empty_endereco} (deve ser 0)")
     print(f"[DIAG] Linhas com Qtd Dig. vazio: {empty_qtd_dig} (deve ser 0)")
     print(f"[DIAG] Linhas com Consumidora vazio: {empty_consumidora}")

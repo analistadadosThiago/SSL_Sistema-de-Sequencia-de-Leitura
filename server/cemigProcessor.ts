@@ -325,7 +325,12 @@ function readWorkbookSheetAsGrid(
         if (!cleaned || cleaned === 'general' || cleaned === '@') return false;
         return /(?:^|[^a-z])(?:d{1,4}|y{2,4})(?:[^a-z]|$)/.test(cleaned);
       };
-      if (
+      if (cell.v instanceof Date && !Number.isNaN(cell.v.getTime())) {
+        const dd = String(cell.v.getUTCDate()).padStart(2, '0');
+        const mm = String(cell.v.getUTCMonth() + 1).padStart(2, '0');
+        const yyyy = String(cell.v.getUTCFullYear());
+        strVal = `${dd}/${mm}/${yyyy}`;
+      } else if (
         cell.t === 'n' &&
         typeof cell.v === 'number' &&
         cell.v >= 25000 &&
@@ -567,30 +572,33 @@ function extractDatePattern(raw: string): string {
   return '';
 }
 
-function detectPreferMDY(rawDates: string[], isPdfSource = false): boolean {
-  if (isPdfSource) {
-    return true;
-  }
-  let hasP1Over12 = false;
-  let hasP2Over12 = false;
-  for (const raw of rawDates) {
-    const clean = extractDatePattern(raw) || raw.trim();
-    const m = clean.match(/^(\d{1,2})[\/\-\.](\d{1,2})[\/\-\.](\d{2,4})/);
-    if (!m) continue;
-    const p1 = Number(m[1]);
-    const p2 = Number(m[2]);
-    if (p1 > 12) hasP1Over12 = true;
-    if (p2 > 12) hasP2Over12 = true;
-  }
-  if (hasP2Over12) return true;
-  if (hasP1Over12) return false;
-  // Padrão CEMIG bruto (ex.: 11/6/2026 -> 06/11/2026, 11/12/2026 -> 12/11/2026)
-  return true;
+type DetectedDateFormat = 'brasileiro' | 'americano' | 'invalido' | 'vazio';
+
+interface SmartDateConversionResult {
+  formatted: string;
+  detectedFormat: DetectedDateFormat;
+  convertedFromAmerican: boolean;
 }
 
-function formatDateToDDMMYYYY(raw: string, preferMDY: boolean): string {
+function isValidCalendarDate(day: number, month: number, year: number): boolean {
+  if (!Number.isInteger(day) || !Number.isInteger(month) || !Number.isInteger(year)) {
+    return false;
+  }
+  if (year < 1900 || year > 2100) return false;
+  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+  const dt = new Date(Date.UTC(year, month - 1, day));
+  return (
+    dt.getUTCFullYear() === year &&
+    dt.getUTCMonth() === month - 1 &&
+    dt.getUTCDate() === day
+  );
+}
+
+function convertDateSmartToDDMMYYYY(raw: string): SmartDateConversionResult {
   const trimmed = (raw ?? '').trim();
-  if (!trimmed) return '';
+  if (!trimmed) {
+    return { formatted: '', detectedFormat: 'vazio', convertedFromAmerican: false };
+  }
 
   // Serial numérico do Excel (ex.: 46343 -> 17/11/2026)
   if (/^\d{5}(\.\d+)?$/.test(trimmed)) {
@@ -601,50 +609,67 @@ function formatDateToDDMMYYYY(raw: string, preferMDY: boolean): string {
       const dd = String(dt.getUTCDate()).padStart(2, '0');
       const mm = String(dt.getUTCMonth() + 1).padStart(2, '0');
       const yyyy = String(dt.getUTCFullYear());
-      return `${dd}/${mm}/${yyyy}`;
+      return {
+        formatted: `${dd}/${mm}/${yyyy}`,
+        detectedFormat: 'brasileiro',
+        convertedFromAmerican: false,
+      };
     }
   }
 
   // ISO YYYY-MM-DD (com ou sem hora anexada)
   const isoMatch = trimmed.match(/(\d{4})[\/\-](\d{1,2})[\/\-](\d{1,2})/);
   if (isoMatch) {
-    const yyyy = isoMatch[1];
-    const mm = isoMatch[2].padStart(2, '0');
-    const dd = isoMatch[3].padStart(2, '0');
-    return `${dd}/${mm}/${yyyy}`;
+    const yearNum = Number(isoMatch[1]);
+    const monthNum = Number(isoMatch[2]);
+    const dayNum = Number(isoMatch[3]);
+    if (!isValidCalendarDate(dayNum, monthNum, yearNum)) {
+      return { formatted: trimmed, detectedFormat: 'invalido', convertedFromAmerican: false };
+    }
+    return {
+      formatted: `${String(dayNum).padStart(2, '0')}/${String(monthNum).padStart(2, '0')}/${String(yearNum).padStart(4, '0')}`,
+      detectedFormat: 'brasileiro',
+      convertedFromAmerican: false,
+    };
   }
 
-  // MM/DD/YYYY ou DD/MM/YYYY (extrai a data e descarta qualquer hora ou prefixo anexado)
+  // DD/MM/YYYY ou MM/DD/YYYY (extrai a data e descarta hora/prefixo anexado)
   const slashMatch = trimmed.match(/(\d{1,2})\s*[\/\-\.]\s*(\d{1,2})\s*[\/\-\.]\s*(\d{2,4})/);
-  if (!slashMatch) return trimmed;
+  if (!slashMatch) {
+    return { formatted: trimmed, detectedFormat: 'invalido', convertedFromAmerican: false };
+  }
 
   const p1 = Number(slashMatch[1]);
   const p2 = Number(slashMatch[2]);
   const rawYear = slashMatch[3];
   const yyyy = rawYear.length === 2 ? `20${rawYear}` : rawYear.padStart(4, '0');
+  const yearNum = Number(yyyy);
 
-  let day: number;
-  let month: number;
-
-  if (p1 > 12 && p2 >= 1 && p2 <= 12) {
-    day = p1;
-    month = p2;
-  } else if (p2 > 12 && p1 >= 1 && p1 <= 12) {
-    month = p1;
-    day = p2;
-  } else if (preferMDY) {
-    month = p1;
-    day = p2;
-  } else {
-    day = p1;
-    month = p2;
+  // Regra inteligente (dayfirst = true primeiro):
+  // - Se p1 > 12 (ex.: 28/11/2026) ou ambos <= 12 (ex.: 11/12/2026) e data válida em DD/MM/YYYY -> mantém brasileiro.
+  if (isValidCalendarDate(p1, p2, yearNum)) {
+    return {
+      formatted: `${String(p1).padStart(2, '0')}/${String(p2).padStart(2, '0')}/${yyyy}`,
+      detectedFormat: 'brasileiro',
+      convertedFromAmerican: false,
+    };
   }
 
-  if (month < 1 || month > 12 || day < 1 || day > 31) {
-    return trimmed;
+  // - Se falhar como brasileiro (ex.: p2 > 12 como 11/28/2026) e for válida em MM/DD/YYYY -> converte de americano para DD/MM/YYYY.
+  if (isValidCalendarDate(p2, p1, yearNum)) {
+    return {
+      formatted: `${String(p2).padStart(2, '0')}/${String(p1).padStart(2, '0')}/${yyyy}`,
+      detectedFormat: 'americano',
+      convertedFromAmerican: true,
+    };
   }
 
-  return `${String(day).padStart(2, '0')}/${String(month).padStart(2, '0')}/${yyyy}`;
+  // - Data inválida em ambos os formatos (ex.: 13/13/2026, 31/02/2026): mantém sem quebrar.
+  return { formatted: trimmed, detectedFormat: 'invalido', convertedFromAmerican: false };
+}
+
+function formatDateToDDMMYYYY(raw: string): string {
+  return convertDateSmartToDDMMYYYY(raw).formatted;
 }
 
 function formatHoraHHMM(raw: string): string {
@@ -3384,7 +3409,6 @@ async function processLeitura3LineLayout(params: {
     modeloRGeralBuffer,
     modeloRGeralFileName,
     populateP3FromStage2,
-    isPdfSource = false,
     logs,
     warningsSet,
     startTime,
@@ -3673,18 +3697,15 @@ async function processLeitura3LineLayout(params: {
     fotosFileName,
   );
 
-  const preferMDY = detectPreferMDY(
-    blocks.map((b) => b.rawData).filter(Boolean),
-    isPdfSource,
-  );
-
   let emptyEnderecoCount = 0;
   let emptyQtdDigCount = 0;
   let emptyConsumidoraCount = 0;
   let emptyClienteCount = 0;
   let firstRawDate = '';
+  let firstDetectedFormat = '';
   let firstConvertedDate = '';
-  let convertedDatesCount = 0;
+  let americanConvertedCount = 0;
+  let brazilianKeptCount = 0;
 
   const finalHeaders: string[] = [...FINAL_HEADERS];
   const records: NormalizedRecord[] = [];
@@ -3700,14 +3721,18 @@ async function processLeitura3LineLayout(params: {
     const ul = extractULFromRzUlLv(rzUlLv);
     const matricula = p3LookupAB.get(rzUlLv) || blk.leiturista || rzUlLv;
     const tipo = classifyTipoFromRzUlLv(rzUlLv);
-    const data = formatDateToDDMMYYYY(blk.rawData, preferMDY);
+    const dateConv = convertDateSmartToDDMMYYYY(blk.rawData);
+    const data = dateConv.formatted;
     if (blk.rawData.trim()) {
       if (!firstRawDate) {
         firstRawDate = blk.rawData.trim();
+        firstDetectedFormat = dateConv.detectedFormat;
         firstConvertedDate = data;
       }
-      if (/^\d{2}\/\d{2}\/\d{4}$/.test(data)) {
-        convertedDatesCount++;
+      if (dateConv.convertedFromAmerican) {
+        americanConvertedCount++;
+      } else if (dateConv.detectedFormat === 'brasileiro') {
+        brazilianKeptCount++;
       }
     }
     const hora = blk.hora || formatHoraHHMM(blk.auxFullTime);
@@ -3760,9 +3785,11 @@ async function processLeitura3LineLayout(params: {
     });
   }
 
-  console.log(`[DATA] Primeira data antes da conversão: ${firstRawDate || '(vazio)'}`);
-  console.log(`[DATA] Primeira data após a conversão: ${firstConvertedDate || '(vazio)'}`);
-  console.log(`[DATA] Total de datas convertidas com sucesso: ${convertedDatesCount}`);
+  console.log(`[DATA] Data original lida: ${firstRawDate || '(vazio)'}`);
+  console.log(`[DATA] Formato detectado: ${firstDetectedFormat || '(vazio)'}`);
+  console.log(`[DATA] Data após conversão: ${firstConvertedDate || '(vazio)'}`);
+  console.log(`[DATA] Total de datas convertidas (americanas): ${americanConvertedCount}`);
+  console.log(`[DATA] Total de datas mantidas (brasileiras): ${brazilianKeptCount}`);
   console.log(`[DIAG] Linhas com Endereço vazio: ${emptyEnderecoCount} (deve ser 0)`);
   console.log(`[DIAG] Linhas com Qtd Dig. vazio: ${emptyQtdDigCount} (deve ser 0)`);
   console.log(`[DIAG] Linhas com Consumidora vazio: ${emptyConsumidoraCount}`);
@@ -4249,16 +4276,11 @@ export async function processCemigWorkbook(
     ...extraColSpecs.map((spec) => spec.header),
   ];
 
-  // Detectar ordem das datas no lote (M/D/YYYY vs D/M/YYYY)
-  const rawDatesSample = fullStage3Grid
-    .slice(1)
-    .map((row) => row[srcDataIdx] ?? '')
-    .filter(Boolean);
-  const preferMDY = detectPreferMDY(rawDatesSample, isPdfSource);
-
   let firstRawDate = '';
+  let firstDetectedFormat = '';
   let firstConvertedDate = '';
-  let convertedDatesCount = 0;
+  let americanConvertedCount = 0;
+  let brazilianKeptCount = 0;
 
   const records: NormalizedRecord[] = [];
   for (let r = 1; r < fullStage3Grid.length; r++) {
@@ -4278,14 +4300,18 @@ export async function processCemigWorkbook(
 
     const cod = (row[srcCodIdx] ?? '').trim();
     const rawDateCell = (row[srcDataIdx] ?? '').trim();
-    const data = formatDateToDDMMYYYY(rawDateCell, preferMDY);
+    const dateConv = convertDateSmartToDDMMYYYY(rawDateCell);
+    const data = dateConv.formatted;
     if (rawDateCell) {
       if (!firstRawDate) {
         firstRawDate = rawDateCell;
+        firstDetectedFormat = dateConv.detectedFormat;
         firstConvertedDate = data;
       }
-      if (/^\d{2}\/\d{2}\/\d{4}$/.test(data)) {
-        convertedDatesCount++;
+      if (dateConv.convertedFromAmerican) {
+        americanConvertedCount++;
+      } else if (dateConv.detectedFormat === 'brasileiro') {
+        brazilianKeptCount++;
       }
     }
     const hora = (row[srcHoraIdx] ?? '').trim();
@@ -4346,9 +4372,11 @@ export async function processCemigWorkbook(
     });
   }
 
-  console.log(`[DATA] Primeira data antes da conversão: ${firstRawDate || '(vazio)'}`);
-  console.log(`[DATA] Primeira data após a conversão: ${firstConvertedDate || '(vazio)'}`);
-  console.log(`[DATA] Total de datas convertidas com sucesso: ${convertedDatesCount}`);
+  console.log(`[DATA] Data original lida: ${firstRawDate || '(vazio)'}`);
+  console.log(`[DATA] Formato detectado: ${firstDetectedFormat || '(vazio)'}`);
+  console.log(`[DATA] Data após conversão: ${firstConvertedDate || '(vazio)'}`);
+  console.log(`[DATA] Total de datas convertidas (americanas): ${americanConvertedCount}`);
+  console.log(`[DATA] Total de datas mantidas (brasileiras): ${brazilianKeptCount}`);
 
   // ORDENAÇÃO OBRIGATÓRIA:
   // Agrupado/ordenado por LEITURISTA (MATRÍCULA) e, dentro de cada leiturista,

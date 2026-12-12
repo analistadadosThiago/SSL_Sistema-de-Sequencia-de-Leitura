@@ -76,12 +76,12 @@ async function runTests() {
   assert.equal(res.stats.povoadoCount, 2, 'Povoado = 2');
   assert.equal(res.stats.ruralCount, 2, 'Rural = 2');
 
-  // Verificar ordenação por Leiturista (4MW, índice 5) e DATA crescente (índice 8): 06/11/2026 -> 07/11/2026 -> 12/11/2026
+  // Verificar ordenação por Leiturista (4MW, índice 5) e DATA crescente (índice 8): 11/06/2026 -> 11/07/2026 -> 11/12/2026
   const rows4MW = res.preview.rows.filter((r) => r[5] === '4MW');
   assert.equal(rows4MW.length, 3, 'Devem existir 3 registros do leiturista 4MW');
   assert.deepEqual(
     rows4MW.map((r) => r[8]),
-    ['06/11/2026', '07/11/2026', '12/11/2026'],
+    ['11/06/2026', '11/07/2026', '11/12/2026'],
     'Datas dentro de 4MW devem estar em dd/mm/aaaa e ordem crescente',
   );
 
@@ -107,7 +107,7 @@ async function runTests() {
   assert.equal(mariaRow[5], '4MW', 'MATRÍCULA');
   assert.equal(mariaRow[6], 'Urbano', 'TIPO');
   assert.equal(mariaRow[7], '00', 'COD');
-  assert.equal(mariaRow[8], '06/11/2026', 'DATA dd/mm/aaaa');
+  assert.equal(mariaRow[8], '11/06/2026', 'DATA dd/mm/aaaa');
   assert.equal(mariaRow[9], '10:03:55 AM', 'HORA preservada');
   assert.equal(mariaRow[10], 'RUA DAS FLORES, 142 - CENTRO', 'ENDEREÇO');
   assert.equal(mariaRow[11], '23873', 'Leit. Anterior');
@@ -2896,7 +2896,7 @@ async function runTests() {
 
   console.log('✅ Teste 15 (Importação PDF Matriz + Consistencia/Nosb/Fotos VBA + Multi-página + Paridade + Validação de erros) passou!');
 
-  console.log('16. Testando conversão obrigatória da coluna DATA (MM/DD/YYYY -> dd/mm/aaaa texto) em PDF e Excel...');
+  console.log('16. Testando validação inteligente da coluna DATA (mantém brasileiro, converte apenas americano e trata inválidas)...');
   const mdyPdfPage = [
     { y: 565, cells: [{ x: MX[0], text: 'CEMIG Distribuição S.A.' }, { x: MX[11], text: 'Pág. 1/1' }] },
     { y: 552, cells: [{ x: MX[0], text: 'Seqüência de Leitura Executada' }] },
@@ -2929,12 +2929,12 @@ async function runTests() {
         { x: MX[12], text: 'Qtd Dig.' },
       ],
     },
-    // Caso principal: 11/12/2026 (MM/DD/YYYY) -> deve virar 12/11/2026
+    // Caso 1: Brasileiro já válido (11/12/2026) -> DEVE manter 11/12/2026
     {
       y: 465,
       cells: [
         { x: MX[0], text: '2.796.450.030-02' },
-        { x: MX[1], text: 'MED_US_1' },
+        { x: MX[1], text: 'MED_BR_AMB' },
         { x: MX[2], text: '03' },
         { x: MX[3], text: '1800' },
         { x: MX[5], text: '11/12/2026' },
@@ -2948,12 +2948,12 @@ async function runTests() {
     },
     { y: 453, cells: [{ x: MX[5], text: '9:11:05 AM' }, { x: MX[6], text: 'RUA TESTE, 10' }] },
     { y: 441, cells: [{ x: MX[0], text: 'CLIENTE UM' }, { x: MX[3], text: '111.111.111-11' }, { x: MX[12], text: '1' }] },
-    // Caso data com hora acoplada e mês/dia de 1 dígito: "11/6/2026 10:25:00" -> "06/11/2026"
+    // Caso 2: Data brasileira com hora acoplada (11/6/2026 10:25) -> mantém 11/06/2026 e hora 10:25
     {
       y: 422,
       cells: [
         { x: MX[0], text: '2.796.450.031-02' },
-        { x: MX[1], text: 'MED_US_2' },
+        { x: MX[1], text: 'MED_BR_1DIG' },
         { x: MX[2], text: '03' },
         { x: MX[3], text: '1800' },
         { x: MX[5], text: '11/6/2026 10:25' },
@@ -2966,15 +2966,15 @@ async function runTests() {
     },
     { y: 410, cells: [{ x: MX[6], text: 'RUA TESTE, 20' }] },
     { y: 398, cells: [{ x: MX[0], text: 'CLIENTE DOIS' }, { x: MX[3], text: '222.222.222-22' }, { x: MX[12], text: '1' }] },
-    // Caso misto com 1 linha p1 > 12 (25/11/2026): NÃO pode estragar 11/12/2026 do PDF!
+    // Caso 3: Data americana inequívoca (11/28/2026) -> DEVE converter para 28/11/2026
     {
       y: 379,
       cells: [
         { x: MX[0], text: '2.796.450.032-02' },
-        { x: MX[1], text: 'MED_US_3' },
+        { x: MX[1], text: 'MED_US_28' },
         { x: MX[2], text: '03' },
         { x: MX[3], text: '1800' },
-        { x: MX[5], text: '25/11/2026' },
+        { x: MX[5], text: '11/28/2026' },
         { x: MX[6], text: '11:40' },
         { x: MX[7], text: '3' },
         { x: MX[8], text: '3' },
@@ -2985,6 +2985,44 @@ async function runTests() {
     },
     { y: 367, cells: [{ x: MX[6], text: 'RUA TESTE, 30' }] },
     { y: 355, cells: [{ x: MX[0], text: 'CLIENTE TRES' }, { x: MX[3], text: '333.333.333-33' }, { x: MX[12], text: '1' }] },
+    // Caso 4: Data brasileira inequívoca (28/11/2026) -> mantém 28/11/2026
+    {
+      y: 336,
+      cells: [
+        { x: MX[0], text: '2.796.450.033-02' },
+        { x: MX[1], text: 'MED_BR_28' },
+        { x: MX[2], text: '03' },
+        { x: MX[3], text: '1800' },
+        { x: MX[5], text: '28/11/2026' },
+        { x: MX[6], text: '12:15' },
+        { x: MX[7], text: '4' },
+        { x: MX[8], text: '4' },
+        { x: MX[9], text: '400' },
+        { x: MX[10], text: '460' },
+        { x: MX[12], text: '00' },
+      ],
+    },
+    { y: 324, cells: [{ x: MX[6], text: 'RUA TESTE, 40' }] },
+    { y: 312, cells: [{ x: MX[0], text: 'CLIENTE QUATRO' }, { x: MX[3], text: '444.444.444-44' }, { x: MX[12], text: '1' }] },
+    // Caso 5: Data inválida (13/13/2026) -> não deve quebrar o sistema
+    {
+      y: 293,
+      cells: [
+        { x: MX[0], text: '2.796.450.034-02' },
+        { x: MX[1], text: 'MED_INV' },
+        { x: MX[2], text: '03' },
+        { x: MX[3], text: '1800' },
+        { x: MX[5], text: '13/13/2026' },
+        { x: MX[6], text: '13:00' },
+        { x: MX[7], text: '5' },
+        { x: MX[8], text: '5' },
+        { x: MX[9], text: '500' },
+        { x: MX[10], text: '550' },
+        { x: MX[12], text: '00' },
+      ],
+    },
+    { y: 281, cells: [{ x: MX[6], text: 'RUA TESTE, 50' }] },
+    { y: 269, cells: [{ x: MX[0], text: 'CLIENTE CINCO' }, { x: MX[3], text: '555.555.555-55' }, { x: MX[12], text: '1' }] },
   ];
   const mdyModelWb = new ExcelJS.Workbook();
   const mdyModelRg = mdyModelWb.addWorksheet('RGeral');
@@ -2999,7 +3037,7 @@ async function runTests() {
 
   const mdyPdfBuf = await buildPdfTableBuffer([mdyPdfPage]);
   const mdyPdfRes = await processCemigWorkbook(mdyPdfBuf, null, {
-    matrizFileName: 'Matriz_MDY.pdf',
+    matrizFileName: 'Matriz_Mista.pdf',
     modeloRGeralBuffer: mdyModelBuf,
     modeloRGeralFileName: 'Modelo_RelatorioGeral.xlsx',
   });
@@ -3016,17 +3054,21 @@ async function runTests() {
     const h = mdyWs.getRow(r).getCell(10);
     mdyDatesMap.set(med, { val: c.value, hora: h.value, numFmt: c.numFmt, type: c.type });
   }
-  assert.equal(mdyDatesMap.get('MED_US_2')?.val, '06/11/2026', '11/6/2026 10:25 -> 06/11/2026');
-  assert.equal(mdyDatesMap.get('MED_US_2')?.hora, '10:25', 'HORA recuperada em HH:MM');
-  assert.equal(mdyDatesMap.get('MED_US_1')?.val, '12/11/2026', '11/12/2026 -> 12/11/2026 mesmo com p1>12 em outra linha');
-  assert.equal(mdyDatesMap.get('MED_US_1')?.hora, '09:11', 'HORA mantida em HH:MM');
-  assert.equal(mdyDatesMap.get('MED_US_3')?.val, '25/11/2026', '25/11/2026 preservado como 25/11/2026');
+  assert.equal(mdyDatesMap.get('MED_BR_1DIG')?.val, '11/06/2026', '11/6/2026 10:25 mantém brasileiro -> 11/06/2026');
+  assert.equal(mdyDatesMap.get('MED_BR_1DIG')?.hora, '10:25', 'HORA recuperada em HH:MM');
+  assert.equal(mdyDatesMap.get('MED_US_28')?.val, '28/11/2026', '11/28/2026 (americano) converte para 28/11/2026');
+  assert.equal(mdyDatesMap.get('MED_BR_28')?.val, '28/11/2026', '28/11/2026 (brasileiro) mantém 28/11/2026');
+  assert.equal(mdyDatesMap.get('MED_BR_AMB')?.val, '11/12/2026', '11/12/2026 (brasileiro válido) mantém 11/12/2026');
+  assert.equal(mdyDatesMap.get('MED_BR_AMB')?.hora, '09:11', 'HORA mantida em HH:MM');
+  assert.equal(mdyDatesMap.get('MED_INV')?.val, '13/13/2026', '13/13/2026 (inválida) não quebra o processamento');
   for (const [med, info] of mdyDatesMap.entries()) {
     assert.equal(typeof info.val, 'string', `${med} DATA deve ser string`);
     assert.equal(info.numFmt, '@', `${med} DATA deve ter numFmt '@'`);
   }
-  assert.equal(mdyChWs.getCell('B2').value, '06/11/2026', 'Controle Horario deve usar dd/mm/aaaa');
-  assert.equal(mdyChWs.getCell('B3').value, '12/11/2026', 'Controle Horario deve usar dd/mm/aaaa (12/11/2026)');
+  // Ordenação crescente dentro do leiturista 5JL: 11/06/2026 -> 28/11/2026 -> 11/12/2026 -> 13/13/2026
+  assert.equal(mdyChWs.getCell('B2').value, '11/06/2026', 'Controle Horario B2 deve ser 11/06/2026');
+  assert.equal(mdyChWs.getCell('B3').value, '28/11/2026', 'Controle Horario B3 deve ser 28/11/2026');
+  assert.equal(mdyChWs.getCell('B4').value, '11/12/2026', 'Controle Horario B4 deve ser 11/12/2026');
   assert.equal(mdyChWs.getCell('B2').numFmt, '@', 'Controle Horario Data deve ser texto @');
 
   assert.ok(mdyPdfRes.relatorioGeralBuffer, 'Relatorio Geral deve ser gerado no teste de DATA');
@@ -3034,12 +3076,15 @@ async function runTests() {
   await mdyRgWb.xlsx.load(new Uint8Array(mdyPdfRes.relatorioGeralBuffer).buffer);
   const mdyRgWs = mdyRgWb.getWorksheet('RGeral')!;
   const mdyHrWs = mdyRgWb.getWorksheet('Hr')!;
-  assert.equal(mdyRgWs.getCell('J3').value, '06/11/2026', 'RGeral col J deve receber 06/11/2026');
-  assert.equal(mdyRgWs.getCell('J4').value, '12/11/2026', 'RGeral col J deve receber 12/11/2026');
-  assert.equal(mdyHrWs.getCell('B6').value, '06/11/2026', 'Hr col B deve receber 06/11/2026');
-  assert.equal(mdyHrWs.getCell('B7').value, '12/11/2026', 'Hr col B deve receber 12/11/2026');
+  assert.equal(mdyRgWs.getCell('J3').value, '11/06/2026', 'RGeral col J3 deve receber 11/06/2026');
+  assert.equal(mdyRgWs.getCell('J4').value, '28/11/2026', 'RGeral col J4 deve receber 28/11/2026');
+  assert.equal(mdyRgWs.getCell('J5').value, '28/11/2026', 'RGeral col J5 deve receber 28/11/2026');
+  assert.equal(mdyRgWs.getCell('J6').value, '11/12/2026', 'RGeral col J6 deve receber 11/12/2026');
+  assert.equal(mdyHrWs.getCell('B6').value, '11/06/2026', 'Hr col B6 deve receber 11/06/2026');
+  assert.equal(mdyHrWs.getCell('B7').value, '28/11/2026', 'Hr col B7 deve receber 28/11/2026');
+  assert.equal(mdyHrWs.getCell('B8').value, '11/12/2026', 'Hr col B8 deve receber 11/12/2026');
 
-  // Testar também Excel com célula Date nativa formatada em dd/mm/yyyy (serial 46338 = 12/11/2026)
+  // Testar também Excel com células Date nativas (dd/mm/yyyy e mm/dd/yyyy) e strings mistas (BR + US + bissexto)
   const dateCellWb = new ExcelJS.Workbook();
   const dateCellWs = dateCellWb.addWorksheet('Leitura');
   const setDc = (r: number, c: number, v: ExcelJS.CellValue, fmt?: string) => {
@@ -3060,17 +3105,30 @@ async function runTests() {
   setDc(8, 7, '09:15'); setDc(8, 10, '10'); setDc(8, 11, '20'); setDc(8, 13, '00');
   setDc(9, 7, 'RUA SERIAL, 10');
   setDc(10, 1, 'CLIENTE SERIAL'); setDc(10, 13, '1');
-  setDc(11, 1, '2.796.450.041-02'); setDc(11, 2, 'MED_DATE_US_STR'); setDc(11, 3, '03'); setDc(11, 4, '1800');
+  setDc(11, 1, '2.796.450.041-02'); setDc(11, 2, 'MED_DATE_BR_STR'); setDc(11, 3, '03'); setDc(11, 4, '1800');
   setDc(11, 6, '11/12/2026', '@');
   setDc(11, 7, '09:30'); setDc(11, 10, '20'); setDc(11, 11, '35'); setDc(11, 13, '00');
   setDc(12, 7, 'RUA SERIAL, 20');
-  setDc(13, 1, 'CLIENTE US'); setDc(13, 13, '1');
+  setDc(13, 1, 'CLIENTE BR'); setDc(13, 13, '1');
+  setDc(14, 1, '2.796.450.042-02'); setDc(14, 2, 'MED_DATE_US_STR'); setDc(14, 3, '03'); setDc(14, 4, '1800');
+  setDc(14, 6, '11/28/2026', '@');
+  setDc(14, 7, '09:45'); setDc(14, 10, '30'); setDc(14, 11, '45'); setDc(14, 13, '00');
+  setDc(15, 7, 'RUA SERIAL, 30');
+  setDc(16, 1, 'CLIENTE US'); setDc(16, 13, '1');
+  setDc(17, 1, '2.796.450.043-02'); setDc(17, 2, 'MED_DATE_LEAP_US'); setDc(17, 3, '03'); setDc(17, 4, '1800');
+  setDc(17, 6, '02/29/2024', '@');
+  setDc(17, 7, '09:50'); setDc(17, 10, '40'); setDc(17, 11, '55'); setDc(17, 13, '00');
+  setDc(18, 7, 'RUA SERIAL, 40');
+  setDc(19, 1, 'CLIENTE LEAP'); setDc(19, 13, '1');
   const dateCellBuf = Buffer.from(await dateCellWb.xlsx.writeBuffer());
   const dateCellRes = await processCemigWorkbook(dateCellBuf, null);
-  assert.equal(dateCellRes.preview.rows[0][8], '12/11/2026', 'Célula Date nativa dd/mm/yyyy (12/11/2026) NÃO pode inverter para 11/12/2026');
-  assert.equal(dateCellRes.preview.rows[1][8], '12/11/2026', 'Célula texto MM/DD/YYYY (11/12/2026) deve converter para 12/11/2026');
+  const excelRowByMed = new Map(dateCellRes.preview.rows.map((row) => [row[1], row[8]]));
+  assert.equal(excelRowByMed.get('MED_DATE_SERIAL'), '12/11/2026', 'Célula Date nativa dd/mm/yyyy (12/11/2026) mantém 12/11/2026');
+  assert.equal(excelRowByMed.get('MED_DATE_BR_STR'), '11/12/2026', 'Célula texto brasileiro (11/12/2026) mantém 11/12/2026');
+  assert.equal(excelRowByMed.get('MED_DATE_US_STR'), '28/11/2026', 'Célula texto americano (11/28/2026) converte para 28/11/2026');
+  assert.equal(excelRowByMed.get('MED_DATE_LEAP_US'), '29/02/2024', 'Célula texto bissexto americano (02/29/2024) converte para 29/02/2024');
 
-  console.log('✅ Teste 16 (Conversão DATA MM/DD/YYYY -> dd/mm/aaaa texto em PDF/Excel e todas as abas) passou!');
+  console.log('✅ Teste 16 (Validação inteligente da coluna DATA em PDF/Excel e todas as abas) passou!');
 }
 
 runTests().catch((err) => {

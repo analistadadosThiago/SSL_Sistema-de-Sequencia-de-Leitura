@@ -116,7 +116,7 @@ class TestCemigProcessor(unittest.TestCase):
         self.assertEqual(ws["F2"].value, "=VLOOKUP(D2,Filtros!$A$1:$B$50000,2,0)")
         self.assertEqual(ws["G2"].value, "Urbano")
         self.assertEqual(ws["H2"].value, "00")
-        self.assertEqual(ws["I2"].value, "06/11/2026")
+        self.assertEqual(ws["I2"].value, "11/06/2026")
         self.assertEqual(ws["J2"].value, "10:03:55 AM")
         self.assertEqual(ws["K2"].value, "RUA DAS FLORES, 142 - CENTRO")
         self.assertEqual(ws["L2"].value, 23873)
@@ -132,7 +132,7 @@ class TestCemigProcessor(unittest.TestCase):
         ws_ch = wb["Controle Horario"]
         self.assertEqual([ws_ch.cell(1, c).value for c in range(1, 6)], CONTROLE_HORARIO_HEADERS)
         self.assertEqual(ws_ch["A2"].value, "4MW")
-        self.assertEqual(ws_ch["B2"].value, "06/11/2026")
+        self.assertEqual(ws_ch["B2"].value, "11/06/2026")
         self.assertEqual(ws_ch["C2"].value, "10:03")
         self.assertEqual(ws_ch["D2"].value, "10:03")
         self.assertEqual(ws_ch["E2"].value, "00:00")
@@ -218,14 +218,16 @@ class TestCemigProcessor(unittest.TestCase):
         self.assertEqual(out_ws["P2"].value, "1")
         self.assertEqual(out_ws["Q2"].value, "00")
 
-    def test_date_mdy_to_ddmmyyyy_conversion(self) -> None:
-        from cemig_processor import _detect_prefer_mdy, _format_date_ddmmyyyy
+    def test_smart_date_validation_and_conversion(self) -> None:
+        from cemig_processor import _convert_date_smart_ddmmyyyy, _format_date_ddmmyyyy
 
-        self.assertTrue(_detect_prefer_mdy(["11/12/2026", "25/11/2026"], is_pdf_source=True))
-        self.assertEqual(_format_date_ddmmyyyy("11/12/2026", True), "12/11/2026")
-        self.assertEqual(_format_date_ddmmyyyy("11/6/2026 10:25:00", True), "06/11/2026")
-        self.assertEqual(_format_date_ddmmyyyy("25/11/2026", True), "25/11/2026")
-        self.assertEqual(_format_date_ddmmyyyy("2026-11-12", True), "12/11/2026")
+        self.assertEqual(_convert_date_smart_ddmmyyyy("11/12/2026"), ("11/12/2026", "brasileiro", False))
+        self.assertEqual(_convert_date_smart_ddmmyyyy("11/28/2026"), ("28/11/2026", "americano", True))
+        self.assertEqual(_convert_date_smart_ddmmyyyy("28/11/2026"), ("28/11/2026", "brasileiro", False))
+        self.assertEqual(_convert_date_smart_ddmmyyyy("11/6/2026 10:25:00"), ("11/06/2026", "brasileiro", False))
+        self.assertEqual(_convert_date_smart_ddmmyyyy("13/13/2026"), ("13/13/2026", "invalido", False))
+        self.assertEqual(_format_date_ddmmyyyy("2026-11-12"), "12/11/2026")
+        self.assertEqual(_format_date_ddmmyyyy("02/29/2024"), "29/02/2024")
 
 
 if __name__ == "__main__":
