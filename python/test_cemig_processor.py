@@ -218,6 +218,15 @@ class TestCemigProcessor(unittest.TestCase):
         self.assertEqual(out_ws["P2"].value, "1")
         self.assertEqual(out_ws["Q2"].value, "00")
 
+    def test_date_mdy_to_ddmmyyyy_conversion(self) -> None:
+        from cemig_processor import _detect_prefer_mdy, _format_date_ddmmyyyy
+
+        self.assertTrue(_detect_prefer_mdy(["11/12/2026", "25/11/2026"], is_pdf_source=True))
+        self.assertEqual(_format_date_ddmmyyyy("11/12/2026", True), "12/11/2026")
+        self.assertEqual(_format_date_ddmmyyyy("11/6/2026 10:25:00", True), "06/11/2026")
+        self.assertEqual(_format_date_ddmmyyyy("25/11/2026", True), "25/11/2026")
+        self.assertEqual(_format_date_ddmmyyyy("2026-11-12", True), "12/11/2026")
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()

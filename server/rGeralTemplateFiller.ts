@@ -273,8 +273,41 @@ function parseSheetDataRows(
 interface StylesContext {
   stylesXml: string | null;
   getTextStyleId: (baseStyleId: string | null) => string | null;
+  getCleanHrTextStyleId: (baseStyleId: string | null) => string | null;
+  isRedStyleId: (styleId: string | null) => boolean;
   getBoldHeaderStyleId: (baseStyleId: string | null) => string | null;
   finalizeStylesXml: () => string | null;
+}
+
+function isRedColorAttrXml(colorTagXml: string): boolean {
+  const rgbAttr = getAttr(colorTagXml, 'rgb');
+  if (rgbAttr) {
+    const cleanHex = rgbAttr.trim().replace(/^#/, '');
+    const hex6 = cleanHex.length === 8 ? cleanHex.slice(2) : cleanHex.length === 6 ? cleanHex : '';
+    if (/^[0-9a-fA-F]{6}$/.test(hex6)) {
+      const r = parseInt(hex6.slice(0, 2), 16);
+      const g = parseInt(hex6.slice(2, 4), 16);
+      const b = parseInt(hex6.slice(4, 6), 16);
+      if (r >= 160 && r - g >= 40 && r - b >= 40) {
+        return true;
+      }
+    }
+  }
+  const indexedAttr = getAttr(colorTagXml, 'indexed');
+  if (indexedAttr === '2' || indexedAttr === '10') {
+    return true;
+  }
+  return false;
+}
+
+function isRedFillXml(fillXml: string): boolean {
+  const pfMatch = /<patternFill\b([^>]*?)(?:\/>|>([\s\S]*?)<\/patternFill>)/.exec(fillXml);
+  if (!pfMatch) return false;
+  const patternType = (getAttr(pfMatch[1], 'patternType') ?? '').toLowerCase();
+  if (!patternType || patternType === 'none' || patternType === 'gray125') return false;
+  const inner = pfMatch[2] ?? '';
+  const colorTags = inner.match(/<(?:fgColor|bgColor)\b[^>]*\/?>/g) ?? [];
+  return colorTags.some((tag) => isRedColorAttrXml(tag));
 }
 
 function createStylesContext(stylesXml: string | null): StylesContext {
@@ -282,6 +315,8 @@ function createStylesContext(stylesXml: string | null): StylesContext {
     return {
       stylesXml: null,
       getTextStyleId: (base) => base,
+      getCleanHrTextStyleId: (base) => base,
+      isRedStyleId: () => false,
       getBoldHeaderStyleId: (base) => base,
       finalizeStylesXml: () => null,
     };
@@ -292,6 +327,8 @@ function createStylesContext(stylesXml: string | null): StylesContext {
     return {
       stylesXml,
       getTextStyleId: (base) => base,
+      getCleanHrTextStyleId: (base) => base,
+      isRedStyleId: () => false,
       getBoldHeaderStyleId: (base) => base,
       finalizeStylesXml: () => stylesXml,
     };
@@ -315,7 +352,18 @@ function createStylesContext(stylesXml: string | null): StylesContext {
     }
   }
 
+  const fillsMatch = /(<fills\b([^>]*)>)([\s\S]*?)(<\/fills>)/.exec(stylesXml);
+  const fillList: string[] = [];
+  if (fillsMatch) {
+    const fillRegex = /<fill\b[^>]*?(?:\/>|>[\s\S]*?<\/fill>)/g;
+    let flm: RegExpExecArray | null;
+    while ((flm = fillRegex.exec(fillsMatch[3])) !== null) {
+      fillList.push(flm[0]);
+    }
+  }
+
   const cache = new Map<string, string>();
+  const cleanHrCache = new Map<string, string>();
   const boldCache = new Map<string, string>();
   const boldFontCache = new Map<string, string>();
   let plainTextStyleIdx: string | null = null;
@@ -334,6 +382,17 @@ function createStylesContext(stylesXml: string | null): StylesContext {
 
   let modified = false;
   let fontsModified = false;
+
+  const isRedStyleId = (styleId: string | null): boolean => {
+    if (styleId === null) return false;
+    const idx = parseInt(styleId, 10);
+    if (!Number.isFinite(idx) || idx < 0 || idx >= xfList.length) return false;
+    const fillIdStr = getAttr(xfList[idx], 'fillId');
+    if (!fillIdStr) return false;
+    const fillIdx = parseInt(fillIdStr, 10);
+    if (!Number.isFinite(fillIdx) || fillIdx < 0 || fillIdx >= fillList.length) return false;
+    return isRedFillXml(fillList[fillIdx]);
+  };
 
   const getOrCreateBoldFontId = (baseFontId: string): string | null => {
     if (!fontsMatch || fontList.length === 0) return null;
@@ -399,6 +458,34 @@ function createStylesContext(stylesXml: string | null): StylesContext {
     return plainTextStyleIdx;
   };
 
+  const getCleanHrTextStyleId = (baseStyleId: string | null): string | null => {
+    if (baseStyleId === null || !isRedStyleId(baseStyleId)) {
+      return getTextStyleId(baseStyleId);
+    }
+    const existing = cleanHrCache.get(baseStyleId);
+    if (existing !== undefined) return existing;
+
+    const idx = parseInt(baseStyleId, 10);
+    if (Number.isFinite(idx) && idx >= 0 && idx < xfList.length) {
+      const baseXf = xfList[idx];
+      const openTagMatch = /^<xf\b([^>]*?)(\/>|>)/.exec(baseXf);
+      if (openTagMatch) {
+        let newAttrs = setAttr(openTagMatch[1], 'numFmtId', '49');
+        newAttrs = setAttr(newAttrs, 'applyNumberFormat', '1');
+        newAttrs = setAttr(newAttrs, 'fillId', '0');
+        newAttrs = setAttr(newAttrs, 'applyFill', '0');
+        const rest = baseXf.slice(openTagMatch[0].length);
+        const cloned = `<xf ${newAttrs}${openTagMatch[2]}${rest}`;
+        const newIdx = String(xfList.length);
+        xfList.push(cloned);
+        modified = true;
+        cleanHrCache.set(baseStyleId, newIdx);
+        return newIdx;
+      }
+    }
+    return getTextStyleId(null);
+  };
+
   const getBoldHeaderStyleId = (baseStyleId: string | null): string | null => {
     const key = baseStyleId ?? '__none__';
     const existing = boldCache.get(key);
@@ -454,6 +541,8 @@ function createStylesContext(stylesXml: string | null): StylesContext {
   return {
     stylesXml,
     getTextStyleId,
+    getCleanHrTextStyleId,
+    isRedStyleId,
     getBoldHeaderStyleId,
     finalizeStylesXml,
   };
@@ -587,6 +676,92 @@ function stripOverlappingHrMerges(sheetXml: string): string {
 function normalizeZipPath(target: string): string {
   const clean = target.replace(/^\/+/, '');
   return clean.startsWith('xl/') ? clean : `xl/${clean}`;
+}
+
+function resolveWorksheetRelPath(sheetZipPath: string, target: string): string {
+  const clean = target.replace(/^\/+/, '');
+  if (clean.startsWith('xl/')) return clean;
+  if (clean.startsWith('../')) {
+    return `xl/${clean.slice(3)}`;
+  }
+  const dirIdx = sheetZipPath.lastIndexOf('/');
+  const dir = dirIdx >= 0 ? sheetZipPath.slice(0, dirIdx) : 'xl/worksheets';
+  return `${dir}/${clean}`;
+}
+
+function parseHrDateSortKey(ddmmyyyy: string): number {
+  const m = /^(\d{1,2})[\/-](\d{1,2})[\/-](\d{4})$/.exec((ddmmyyyy ?? '').trim());
+  if (!m) return Number.MAX_SAFE_INTEGER;
+  return Number(m[3]) * 10000 + Number(m[2]) * 100 + Number(m[1]);
+}
+
+function sortHrRowsAscending(rows: HrRowData[]): HrRowData[] {
+  return [...rows].sort((a, b) => {
+    const matrCmp = (a.matricula ?? '').trim().localeCompare((b.matricula ?? '').trim(), 'pt-BR', {
+      sensitivity: 'base',
+    });
+    if (matrCmp !== 0) return matrCmp;
+    return parseHrDateSortKey(a.data) - parseHrDateSortKey(b.data);
+  });
+}
+
+function applyFreezePanesRow6(sheetXml: string): string {
+  const paneTag = '<pane ySplit="5" topLeftCell="A6" activePane="bottomLeft" state="frozen"/>';
+  if (/<sheetViews\b[^>]*>[\s\S]*?<\/sheetViews>/.test(sheetXml)) {
+    return sheetXml.replace(
+      /(<sheetViews\b[^>]*>)([\s\S]*?)(<\/sheetViews>)/,
+      (_, openSv: string, innerSv: string, closeSv: string) => {
+        let updated = innerSv.replace(/<pane\b[^>]*?(?:\/>|>[\s\S]*?<\/pane>)/g, '');
+        if (/<sheetView\b([^>]*?)\/>/.test(updated)) {
+          updated = updated.replace(
+            /<sheetView\b([^>]*?)\/>/,
+            `<sheetView$1>${paneTag}<selection pane="bottomLeft" activeCell="A6" sqref="A6"/></sheetView>`,
+          );
+        } else if (/<sheetView\b([^>]*?)>/.test(updated)) {
+          updated = updated.replace(/<sheetView\b([^>]*?)>/, `<sheetView$1>${paneTag}`);
+          if (/<selection\b/.test(updated)) {
+            updated = updated.replace(
+              /<selection\b([^>]*?)(\/?)>/,
+              (__, selAttrs: string, slash: string) => {
+                let nextAttrs = setAttr(selAttrs, 'pane', 'bottomLeft');
+                nextAttrs = setAttr(nextAttrs, 'activeCell', 'A6');
+                nextAttrs = setAttr(nextAttrs, 'sqref', 'A6');
+                return `<selection ${nextAttrs.trim()}${slash}>`;
+              },
+            );
+          } else {
+            updated = updated.replace(
+              '</sheetView>',
+              '<selection pane="bottomLeft" activeCell="A6" sqref="A6"/></sheetView>',
+            );
+          }
+        } else {
+          updated = `<sheetView workbookViewId="0">${paneTag}<selection pane="bottomLeft" activeCell="A6" sqref="A6"/></sheetView>`;
+        }
+        return `${openSv}${updated}${closeSv}`;
+      },
+    );
+  }
+  const svBlock = `<sheetViews><sheetView workbookViewId="0">${paneTag}<selection pane="bottomLeft" activeCell="A6" sqref="A6"/></sheetView></sheetViews>`;
+  if (/<sheetFormatPr\b/.test(sheetXml)) {
+    return sheetXml.replace(/<sheetFormatPr\b/, `${svBlock}<sheetFormatPr`);
+  }
+  if (/<cols\b/.test(sheetXml)) {
+    return sheetXml.replace(/<cols\b/, `${svBlock}<cols`);
+  }
+  return sheetXml.replace(/<sheetData\b/, `${svBlock}<sheetData`);
+}
+
+function updateRangeEndRow(refAttr: string, targetEndRow: number): string | null {
+  const parts = refAttr.split(':');
+  if (parts.length !== 2) return null;
+  const p1 = parseCellRef(parts[0]);
+  const p2 = parseCellRef(parts[1]);
+  if (!p1 || !p2 || p1.colNum > 5 || p1.rowNum > 6) return null;
+  const startLetters = colNumToLetters(p1.colNum);
+  const endLetters = colNumToLetters(p2.colNum);
+  const clampedEndRow = Math.max(targetEndRow, p1.rowNum);
+  return `${startLetters}${p1.rowNum}:${endLetters}${clampedEndRow}`;
 }
 
 export async function fillRGeralTemplateOOXML(params: {
@@ -923,6 +1098,7 @@ export async function fillRGeralTemplateOOXML(params: {
   // ============================================================================
   // Nova Rotina Adicional: Copiar "Controle Horario" para a aba "Hr" (linha 6)
   // ============================================================================
+  const sortedHrRows = sortHrRowsAscending(hrRows);
   const hrSheetFound = Boolean(hrSheetZipPath && zip.file(hrSheetZipPath));
   console.log(`[Hr] Aba 'Hr' encontrada: ${hrSheetFound ? 'sim' : 'não'}`);
 
@@ -973,7 +1149,7 @@ export async function fillRGeralTemplateOOXML(params: {
       zip.file('[Content_Types].xml', contentTypesXml);
     }
 
-    hrSheetXml = createFreshHrWorksheetXml(hrRows);
+    hrSheetXml = createFreshHrWorksheetXml(sortedHrRows);
   }
 
   hrSheetXml = stripOverlappingHrMerges(hrSheetXml);
@@ -988,6 +1164,34 @@ export async function fillRGeralTemplateOOXML(params: {
   const hrExistingRows = hrSheetDataBlock
     ? parseSheetDataRows(hrSheetDataBlock[2], sharedStrings)
     : new Map<number, ParsedRow>();
+
+  // Capturar estilos das linhas de exemplo do modelo (linha 6+) para herdar formato de tabela sem preencher vermelho
+  interface HrSampleStyleRow {
+    rowAttrs: string;
+    colStyles: Map<number, string | null>;
+    hasRed: boolean;
+  }
+  const allSampleRows: HrSampleStyleRow[] = [];
+  for (const rNum of Array.from(hrExistingRows.keys()).filter((n) => n >= 6).sort((a, b) => a - b)) {
+    const sampleRow = hrExistingRows.get(rNum)!;
+    const colStyles = new Map<number, string | null>();
+    let hasAnyStyle = false;
+    let hasRed = false;
+    for (let c = 1; c <= HR_COLUMN_HEADERS.length; c++) {
+      const sAttr = sampleRow.cells.get(c)?.styleAttr ?? null;
+      if (sAttr !== null) {
+        hasAnyStyle = true;
+        if (stylesCtx.isRedStyleId(sAttr)) hasRed = true;
+      }
+      colStyles.set(c, sAttr);
+    }
+    if (hasAnyStyle) {
+      allSampleRows.push({ rowAttrs: sampleRow.rowAttrs, colStyles, hasRed });
+    }
+    if (allSampleRows.length >= 6) break;
+  }
+  const nonRedSamples = allSampleRows.filter((s) => !s.hasRed);
+  const templateSampleRows = (nonRedSamples.length > 0 ? nonRedSamples : allSampleRows).slice(0, 2);
 
   const hrRebuiltRows: string[] = [];
   let hrMaxRowWritten = 5;
@@ -1014,11 +1218,11 @@ export async function fillRGeralTemplateOOXML(params: {
     hrRebuiltRows.push(`<row r="5" spans="1:5">${hrHdrCells.join('')}</row>`);
   }
 
-  // Linhas 6 em diante: colar APENAS os dados do Controle Horário (linha 2 em diante)
-  for (let i = 0; i < hrRows.length; i++) {
+  // Linhas 6 em diante: colar APENAS os dados do Controle Horário (linha 2 em diante), herdando estilo da tabela sem cor vermelha
+  for (let i = 0; i < sortedHrRows.length; i++) {
     const rowNum = 6 + i;
     hrMaxRowWritten = rowNum;
-    const hr = hrRows[i];
+    const hr = sortedHrRows[i];
     const rowValues = [
       hr.matricula,
       hr.data,
@@ -1027,19 +1231,27 @@ export async function fillRGeralTemplateOOXML(params: {
       hr.tempoServico,
     ];
     const prevRow = hrExistingRows.get(rowNum);
+    const fallbackSample =
+      templateSampleRows.length > 0 ? templateSampleRows[i % templateSampleRows.length] : null;
     const rowCellsXml: string[] = [];
 
     for (let c = 1; c <= rowValues.length; c++) {
       const ref = `${colNumToLetters(c)}${rowNum}`;
-      const origStyle = prevRow?.cells.get(c)?.styleAttr ?? null;
+      let origStyle = prevRow?.cells.get(c)?.styleAttr ?? fallbackSample?.colStyles.get(c) ?? null;
+      if (origStyle !== null && stylesCtx.isRedStyleId(origStyle) && fallbackSample) {
+        const cleanFallback = fallbackSample.colStyles.get(c) ?? null;
+        if (cleanFallback !== null && !stylesCtx.isRedStyleId(cleanFallback)) {
+          origStyle = cleanFallback;
+        }
+      }
+      const cleanStyleId = stylesCtx.getCleanHrTextStyleId(origStyle);
       const strVal = String(rowValues[c - 1] ?? '');
       if (strVal === '') {
-        if (origStyle !== null) {
-          rowCellsXml.push(`<c r="${ref}" s="${origStyle}"/>`);
+        if (cleanStyleId !== null) {
+          rowCellsXml.push(`<c r="${ref}" s="${cleanStyleId}"/>`);
         }
       } else {
-        const textStyleId = stylesCtx.getTextStyleId(origStyle);
-        rowCellsXml.push(buildInlineStrCellXml(ref, strVal, textStyleId));
+        rowCellsXml.push(buildInlineStrCellXml(ref, strVal, cleanStyleId));
       }
     }
 
@@ -1052,15 +1264,16 @@ export async function fillRGeralTemplateOOXML(params: {
       }
     }
 
-    const rowAttrs = prevRow
-      ? setAttr(prevRow.rowAttrs, 'r', String(rowNum))
+    const baseRowAttrs = prevRow?.rowAttrs ?? fallbackSample?.rowAttrs ?? null;
+    const rowAttrs = baseRowAttrs
+      ? setAttr(baseRowAttrs, 'r', String(rowNum))
       : `r="${rowNum}" spans="1:5"`;
     hrRebuiltRows.push(`<row ${rowAttrs.trim()}>${rowCellsXml.join('')}</row>`);
   }
 
-  // Limpar linhas excedentes de A..E a partir da linha 6 + hrRows.length (de processamentos anteriores)
+  // Limpar linhas excedentes de A..E a partir da linha 6 + sortedHrRows.length (de processamentos anteriores)
   const hrTrailingRows = Array.from(hrExistingRows.keys())
-    .filter((r) => r >= 6 + hrRows.length)
+    .filter((r) => r >= 6 + sortedHrRows.length)
     .sort((a, b) => a - b);
   for (const r of hrTrailingRows) {
     const prevRow = hrExistingRows.get(r)!;
@@ -1085,6 +1298,70 @@ export async function fillRGeralTemplateOOXML(params: {
     newHrSheetDataXml +
     hrSheetXml.slice(hrSheetDataMatch.index + hrSheetDataMatch[0].length);
 
+  // Atualizar autoFilter na própria aba Hr, caso exista, para cobrir até a última linha colada
+  hrSheetXml = hrSheetXml.replace(/<autoFilter\b([^>]*?)(\/?)>/, (full, afAttrs: string, slash: string) => {
+    const afRef = getAttr(afAttrs, 'ref');
+    if (!afRef) return full;
+    const nextRef = updateRangeEndRow(afRef, Math.max(5 + sortedHrRows.length, 6));
+    if (!nextRef) return full;
+    return `<autoFilter ${setAttr(afAttrs, 'ref', nextRef).trim()}${slash}>`;
+  });
+
+  // Atualizar Tabelas Estruturadas (<tableParts> -> xl/tables/tableN.xml) na aba Hr para incluir todas as linhas coladas
+  let tableFormatPreserved = true;
+  if (/<tableParts\b/.test(hrSheetXml)) {
+    const sheetSlashIdx = hrSheetZipPath.lastIndexOf('/');
+    const sheetDir = sheetSlashIdx >= 0 ? hrSheetZipPath.slice(0, sheetSlashIdx) : 'xl/worksheets';
+    const sheetFile = sheetSlashIdx >= 0 ? hrSheetZipPath.slice(sheetSlashIdx + 1) : hrSheetZipPath;
+    const sheetRelsPath = `${sheetDir}/_rels/${sheetFile}.rels`;
+    const sheetRelsEntry = zip.file(sheetRelsPath);
+    if (sheetRelsEntry) {
+      const sheetRelsXml = await sheetRelsEntry.async('string');
+      const sheetRelMap = new Map<string, string>();
+      const sRelRegex = /<Relationship\b([^>]*?)\/?>(?:<\/Relationship>)?/g;
+      let srm: RegExpExecArray | null;
+      while ((srm = sRelRegex.exec(sheetRelsXml)) !== null) {
+        const sid = getAttr(srm[1], 'Id');
+        const stgt = getAttr(srm[1], 'Target');
+        if (sid && stgt) sheetRelMap.set(sid, stgt);
+      }
+      const tpRegex = /<tablePart\b([^>]*?)\/>/g;
+      let tpm: RegExpExecArray | null;
+      while ((tpm = tpRegex.exec(hrSheetXml)) !== null) {
+        const tpRId = getAttr(tpm[1], 'r:id') ?? getAttr(tpm[1], 'id');
+        if (!tpRId) continue;
+        const tpTarget = sheetRelMap.get(tpRId);
+        if (!tpTarget) continue;
+        const tableZipPath = resolveWorksheetRelPath(hrSheetZipPath, tpTarget);
+        const tableEntry = zip.file(tableZipPath);
+        if (!tableEntry) {
+          tableFormatPreserved = false;
+          continue;
+        }
+        let tableXml = await tableEntry.async('string');
+        const tableEndTarget = Math.max(5 + sortedHrRows.length, 6);
+        tableXml = tableXml.replace(/<table\b([^>]*?)>/, (full, tAttrs: string) => {
+          const tRef = getAttr(tAttrs, 'ref');
+          if (!tRef) return full;
+          const nextRef = updateRangeEndRow(tRef, tableEndTarget);
+          if (!nextRef) return full;
+          return `<table ${setAttr(tAttrs, 'ref', nextRef).trim()}>`;
+        });
+        tableXml = tableXml.replace(/<autoFilter\b([^>]*?)(\/?)>/, (full, afAttrs: string, slash: string) => {
+          const afRef = getAttr(afAttrs, 'ref');
+          if (!afRef) return full;
+          const nextRef = updateRangeEndRow(afRef, tableEndTarget);
+          if (!nextRef) return full;
+          return `<autoFilter ${setAttr(afAttrs, 'ref', nextRef).trim()}${slash}>`;
+        });
+        zip.file(tableZipPath, tableXml);
+      }
+    }
+  }
+
+  // Congelar linhas 1 a 5 da aba Hr (equivale a ws.freeze_panes = "A6")
+  hrSheetXml = applyFreezePanesRow6(hrSheetXml);
+
   const hrDimRef = `A1:${colNumToLetters(hrMaxColUsed)}${Math.max(hrMaxRowWritten, 6)}`;
   if (/<dimension\b[^>]*\/>/.test(hrSheetXml)) {
     hrSheetXml = hrSheetXml.replace(
@@ -1094,9 +1371,12 @@ export async function fillRGeralTemplateOOXML(params: {
   }
   zip.file(hrSheetZipPath, hrSheetXml);
 
-  console.log(`[Hr] Linhas copiadas do Controle Horário (a partir da linha 2): ${hrRows.length}`);
+  console.log(`[Hr] Linhas copiadas do Controle Horário (a partir da linha 2): ${sortedHrRows.length}`);
+  console.log('[Hr] Ordenação aplicada: Matricula (A-Z) e Data (crescente)');
+  console.log('[Hr] Congelamento aplicado: linhas 1 a 5');
+  console.log(`[Hr] Formatação de tabela preservada: ${tableFormatPreserved ? 'sim' : 'não'}`);
   console.log(
-    `[Hr] Dados colados a partir da linha 6 da aba 'Hr' até a linha ${hrRows.length + 5}`,
+    `[Hr] Dados colados a partir da linha 6 da aba 'Hr' até a linha ${sortedHrRows.length + 5}`,
   );
 
   const updatedStylesXml = stylesCtx.finalizeStylesXml();
@@ -1302,6 +1582,9 @@ export async function fillRGeralTemplateOOXML(params: {
     if (!verifyHrText.includes('<worksheet') || !verifyHrText.includes('</worksheet>')) {
       throw new Error(`XML da aba ${hrActualSheetName} malformado após gravação.`);
     }
+    if (!verifyHrText.includes('ySplit="5"') || !verifyHrText.includes('state="frozen"')) {
+      throw new Error(`Congelamento das linhas 1 a 5 não aplicado na aba ${hrActualSheetName}.`);
+    }
 
     const reopenHrWs = reopenWb.Sheets[hrActualSheetName];
     let actualHrDataRows = 0;
@@ -1325,13 +1608,13 @@ export async function fillRGeralTemplateOOXML(params: {
       }
       actualHrDataRows = hrDataRowSet.size;
     }
-    const hrMatch = actualHrDataRows === hrRows.length;
+    const hrMatch = actualHrDataRows === sortedHrRows.length;
     console.log(
-      `[Hr] Verificação pós-gravação: aba '${hrActualSheetName}' tem ${actualHrDataRows} linhas de dados a partir da linha 6. Match com Controle Horário (linhas 2 a ${hrRows.length + 1}): ${hrMatch ? 'sim' : 'não'}`,
+      `[Hr] Verificação pós-gravação: aba '${hrActualSheetName}' tem ${actualHrDataRows} linhas de dados a partir da linha 6. Match com Controle Horário (linhas 2 a ${sortedHrRows.length + 1}): ${hrMatch ? 'sim' : 'não'}`,
     );
     if (!hrMatch) {
       throw new Error(
-        `Contagem de linhas da aba "${hrActualSheetName}" (${actualHrDataRows}) difere do Controle Horário (${hrRows.length}).`,
+        `Contagem de linhas da aba "${hrActualSheetName}" (${actualHrDataRows}) difere do Controle Horário (${sortedHrRows.length}).`,
       );
     }
 

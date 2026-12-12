@@ -316,7 +316,24 @@ function readWorkbookSheetAsGrid(
       if (!cell) continue;
 
       let strVal = '';
-      if (typeof cell.w === 'string' && cell.w.length > 0) {
+      const isExcelDateFmt = (z: unknown): boolean => {
+        if (typeof z !== 'string') return false;
+        const cleaned = z
+          .replace(/"[^"]*"/g, '')
+          .replace(/\[[^\]]*\]/g, '')
+          .toLowerCase();
+        if (!cleaned || cleaned === 'general' || cleaned === '@') return false;
+        return /(?:^|[^a-z])(?:d{1,4}|y{2,4})(?:[^a-z]|$)/.test(cleaned);
+      };
+      if (
+        cell.t === 'n' &&
+        typeof cell.v === 'number' &&
+        cell.v >= 25000 &&
+        cell.v <= 80000 &&
+        isExcelDateFmt(cell.z)
+      ) {
+        strVal = String(Math.floor(cell.v));
+      } else if (typeof cell.w === 'string' && cell.w.length > 0) {
         strVal = cell.w;
       } else if (cell.v !== undefined && cell.v !== null) {
         strVal = String(cell.v);
@@ -537,11 +554,28 @@ function isPageNoiseRow(row: string[]): boolean {
 // Date & Time Conversion and Sorting Helpers
 // ============================================================================
 
-function detectPreferMDY(rawDates: string[]): boolean {
+function extractDatePattern(raw: string): string {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed) return '';
+  if (/^\d{5}(\.\d+)?$/.test(trimmed)) return trimmed;
+  const isoMatch = trimmed.match(/(\d{4})[\/\-](\d{1,2})[\/\-](\d{1,2})/);
+  if (isoMatch) return isoMatch[0];
+  const slashMatch = trimmed.match(/(\d{1,2})\s*[\/\-\.]\s*(\d{1,2})\s*[\/\-\.]\s*(\d{2,4})/);
+  if (slashMatch) {
+    return `${slashMatch[1]}/${slashMatch[2]}/${slashMatch[3]}`;
+  }
+  return '';
+}
+
+function detectPreferMDY(rawDates: string[], isPdfSource = false): boolean {
+  if (isPdfSource) {
+    return true;
+  }
   let hasP1Over12 = false;
   let hasP2Over12 = false;
   for (const raw of rawDates) {
-    const m = raw.trim().match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{2,4})/);
+    const clean = extractDatePattern(raw) || raw.trim();
+    const m = clean.match(/^(\d{1,2})[\/\-\.](\d{1,2})[\/\-\.](\d{2,4})/);
     if (!m) continue;
     const p1 = Number(m[1]);
     const p2 = Number(m[2]);
@@ -555,7 +589,7 @@ function detectPreferMDY(rawDates: string[]): boolean {
 }
 
 function formatDateToDDMMYYYY(raw: string, preferMDY: boolean): string {
-  const trimmed = raw.trim();
+  const trimmed = (raw ?? '').trim();
   if (!trimmed) return '';
 
   // Serial numérico do Excel (ex.: 46343 -> 17/11/2026)
@@ -571,8 +605,8 @@ function formatDateToDDMMYYYY(raw: string, preferMDY: boolean): string {
     }
   }
 
-  // ISO YYYY-MM-DD
-  const isoMatch = trimmed.match(/^(\d{4})[\/\-](\d{1,2})[\/\-](\d{1,2})/);
+  // ISO YYYY-MM-DD (com ou sem hora anexada)
+  const isoMatch = trimmed.match(/(\d{4})[\/\-](\d{1,2})[\/\-](\d{1,2})/);
   if (isoMatch) {
     const yyyy = isoMatch[1];
     const mm = isoMatch[2].padStart(2, '0');
@@ -580,7 +614,8 @@ function formatDateToDDMMYYYY(raw: string, preferMDY: boolean): string {
     return `${dd}/${mm}/${yyyy}`;
   }
 
-  const slashMatch = trimmed.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{2,4})/);
+  // MM/DD/YYYY ou DD/MM/YYYY (extrai a data e descarta qualquer hora ou prefixo anexado)
+  const slashMatch = trimmed.match(/(\d{1,2})\s*[\/\-\.]\s*(\d{1,2})\s*[\/\-\.]\s*(\d{2,4})/);
   if (!slashMatch) return trimmed;
 
   const p1 = Number(slashMatch[1]);
@@ -591,10 +626,10 @@ function formatDateToDDMMYYYY(raw: string, preferMDY: boolean): string {
   let day: number;
   let month: number;
 
-  if (p1 > 12) {
+  if (p1 > 12 && p2 >= 1 && p2 <= 12) {
     day = p1;
     month = p2;
-  } else if (p2 > 12) {
+  } else if (p2 > 12 && p1 >= 1 && p1 <= 12) {
     month = p1;
     day = p2;
   } else if (preferMDY) {
@@ -603,6 +638,10 @@ function formatDateToDDMMYYYY(raw: string, preferMDY: boolean): string {
   } else {
     day = p1;
     month = p2;
+  }
+
+  if (month < 1 || month > 12 || day < 1 || day > 31) {
+    return trimmed;
   }
 
   return `${String(day).padStart(2, '0')}/${String(month).padStart(2, '0')}/${yyyy}`;
@@ -733,7 +772,6 @@ export function buildControleHorarioRows(records: NormalizedRecord[]): ControleH
   const rows: ControleHorarioRow[] = [];
   const sortedGroups = Array.from(groups.values()).sort((a, b) => {
     const matrCmp = a.matricula.localeCompare(b.matricula, 'pt-BR', {
-      numeric: true,
       sensitivity: 'base',
     });
     if (matrCmp !== 0) return matrCmp;
@@ -3049,10 +3087,10 @@ async function buildOutputWorkbookAndResult(params: {
           wrapText: false,
         };
       }
-      if (typeof cell.value === 'string') {
-        if (/^0\d+$/.test(cell.value) || c === 5 || c === 9) {
-          cell.numFmt = '@';
-        }
+      if (c === 5 || c === 9 || c === 17) {
+        cell.numFmt = '@';
+      } else if (typeof cell.value === 'string' && /^0\d+$/.test(cell.value)) {
+        cell.numFmt = '@';
       }
     }
   }
@@ -3325,6 +3363,7 @@ async function processLeitura3LineLayout(params: {
   modeloRGeralBuffer?: Buffer | null;
   modeloRGeralFileName?: string | null;
   populateP3FromStage2: boolean;
+  isPdfSource?: boolean;
   logs: StageStepLog[];
   warningsSet: Set<string>;
   startTime: number;
@@ -3345,6 +3384,7 @@ async function processLeitura3LineLayout(params: {
     modeloRGeralBuffer,
     modeloRGeralFileName,
     populateP3FromStage2,
+    isPdfSource = false,
     logs,
     warningsSet,
     startTime,
@@ -3488,13 +3528,31 @@ async function processLeitura3LineLayout(params: {
     // Linha principal do medidor: Medidor em B não vazio E T.Reg em C preenchido
     if (colB !== '' && colC !== '') {
       flushActiveBlock();
+      const col5Raw = (row[5] ?? '').trim();
+      const col4Raw = (row[4] ?? '').trim();
+      const col6Raw = (row[6] ?? '').trim();
+      let rawDataCandidate = col5Raw;
+      if (!extractDatePattern(rawDataCandidate)) {
+        if (extractDatePattern(col4Raw)) {
+          rawDataCandidate = extractDatePattern(col4Raw);
+        } else if (extractDatePattern(col6Raw)) {
+          rawDataCandidate = extractDatePattern(col6Raw);
+        }
+      }
+      let horaCandidate = formatHoraHHMM(col6Raw);
+      if ((!horaCandidate || extractDatePattern(col6Raw)) && col5Raw) {
+        const inlineTimeMatch = col5Raw.match(/(\d{1,2}:\d{2}(?::\d{2})?(?:\s*(?:AM|PM))?)/i);
+        if (inlineTimeMatch) {
+          horaCandidate = formatHoraHHMM(inlineTimeMatch[1]);
+        }
+      }
       activeBlock = {
         instalacao: colA,
         medidor: colB,
         registro: colC,
         cod: (row[3] ?? '').trim(),
-        rawData: (row[5] ?? '').trim(),
-        hora: formatHoraHHMM((row[6] ?? '').trim()),
+        rawData: rawDataCandidate,
+        hora: horaCandidate,
         aExec: (row[7] ?? '').trim(),
         exec: (row[8] ?? '').trim(),
         leitAntRaw: (row[9] ?? '').trim(),
@@ -3617,12 +3675,16 @@ async function processLeitura3LineLayout(params: {
 
   const preferMDY = detectPreferMDY(
     blocks.map((b) => b.rawData).filter(Boolean),
+    isPdfSource,
   );
 
   let emptyEnderecoCount = 0;
   let emptyQtdDigCount = 0;
   let emptyConsumidoraCount = 0;
   let emptyClienteCount = 0;
+  let firstRawDate = '';
+  let firstConvertedDate = '';
+  let convertedDatesCount = 0;
 
   const finalHeaders: string[] = [...FINAL_HEADERS];
   const records: NormalizedRecord[] = [];
@@ -3639,6 +3701,15 @@ async function processLeitura3LineLayout(params: {
     const matricula = p3LookupAB.get(rzUlLv) || blk.leiturista || rzUlLv;
     const tipo = classifyTipoFromRzUlLv(rzUlLv);
     const data = formatDateToDDMMYYYY(blk.rawData, preferMDY);
+    if (blk.rawData.trim()) {
+      if (!firstRawDate) {
+        firstRawDate = blk.rawData.trim();
+        firstConvertedDate = data;
+      }
+      if (/^\d{2}\/\d{2}\/\d{4}$/.test(data)) {
+        convertedDatesCount++;
+      }
+    }
     const hora = blk.hora || formatHoraHHMM(blk.auxFullTime);
 
     const antNum = parseNumberForCalc(blk.leitAntRaw);
@@ -3689,6 +3760,9 @@ async function processLeitura3LineLayout(params: {
     });
   }
 
+  console.log(`[DATA] Primeira data antes da conversão: ${firstRawDate || '(vazio)'}`);
+  console.log(`[DATA] Primeira data após a conversão: ${firstConvertedDate || '(vazio)'}`);
+  console.log(`[DATA] Total de datas convertidas com sucesso: ${convertedDatesCount}`);
   console.log(`[DIAG] Linhas com Endereço vazio: ${emptyEnderecoCount} (deve ser 0)`);
   console.log(`[DIAG] Linhas com Qtd Dig. vazio: ${emptyQtdDigCount} (deve ser 0)`);
   console.log(`[DIAG] Linhas com Consumidora vazio: ${emptyConsumidoraCount}`);
@@ -3774,10 +3848,8 @@ export async function processCemigWorkbook(
   const populateP3FromStage2 = options.populatePlanilha3FromStage2 ?? true;
 
   // Read Matriz workbook (Excel inalterado; se PDF, converte antes para layout 010.xlsx)
-  const { sheetName, grid, planilha3Grid: embeddedP3 } = isPdfBuffer(
-    matrizBuffer,
-    options.matrizFileName,
-  )
+  const isPdfSource = isPdfBuffer(matrizBuffer, options.matrizFileName);
+  const { sheetName, grid, planilha3Grid: embeddedP3 } = isPdfSource
     ? await extractMatrizPdfTo010Grid(matrizBuffer, options.matrizFileName || 'Matriz.pdf')
     : readWorkbookSheetAsGrid(matrizBuffer);
 
@@ -3811,6 +3883,7 @@ export async function processCemigWorkbook(
       modeloRGeralBuffer: options.modeloRGeralBuffer,
       modeloRGeralFileName: options.modeloRGeralFileName,
       populateP3FromStage2,
+      isPdfSource,
       logs,
       warningsSet,
       startTime,
@@ -4181,7 +4254,11 @@ export async function processCemigWorkbook(
     .slice(1)
     .map((row) => row[srcDataIdx] ?? '')
     .filter(Boolean);
-  const preferMDY = detectPreferMDY(rawDatesSample);
+  const preferMDY = detectPreferMDY(rawDatesSample, isPdfSource);
+
+  let firstRawDate = '';
+  let firstConvertedDate = '';
+  let convertedDatesCount = 0;
 
   const records: NormalizedRecord[] = [];
   for (let r = 1; r < fullStage3Grid.length; r++) {
@@ -4200,7 +4277,17 @@ export async function processCemigWorkbook(
     const tipo = classifyTipoFromRzUlLv(rzUlLv);
 
     const cod = (row[srcCodIdx] ?? '').trim();
-    const data = formatDateToDDMMYYYY(row[srcDataIdx] ?? '', preferMDY);
+    const rawDateCell = (row[srcDataIdx] ?? '').trim();
+    const data = formatDateToDDMMYYYY(rawDateCell, preferMDY);
+    if (rawDateCell) {
+      if (!firstRawDate) {
+        firstRawDate = rawDateCell;
+        firstConvertedDate = data;
+      }
+      if (/^\d{2}\/\d{2}\/\d{4}$/.test(data)) {
+        convertedDatesCount++;
+      }
+    }
     const hora = (row[srcHoraIdx] ?? '').trim();
     const endereco = (row[srcEnderecoIdx] ?? '').trim();
     const leitAntRaw = (row[srcLeitAntIdx] ?? '').trim();
@@ -4258,6 +4345,10 @@ export async function processCemigWorkbook(
       originalOrder: r,
     });
   }
+
+  console.log(`[DATA] Primeira data antes da conversão: ${firstRawDate || '(vazio)'}`);
+  console.log(`[DATA] Primeira data após a conversão: ${firstConvertedDate || '(vazio)'}`);
+  console.log(`[DATA] Total de datas convertidas com sucesso: ${convertedDatesCount}`);
 
   // ORDENAÇÃO OBRIGATÓRIA:
   // Agrupado/ordenado por LEITURISTA (MATRÍCULA) e, dentro de cada leiturista,

@@ -301,6 +301,11 @@ def _extract_matriz_pdf_to_010_grid(
                 }
                 if nt in mapping and mapping[nt] not in anchors:
                     anchors[mapping[nt]] = x
+                elif nt in ("data leitura", "dt.", "dt") and 5 not in anchors:
+                    anchors[5] = x
+                elif nt in ("data hora", "data/hora"):
+                    anchors.setdefault(5, x)
+                    anchors.setdefault(6, x + 48)
                 elif nt.startswith("leit. ant") or nt.startswith("leit ant"):
                     anchors.setdefault(9, x)
                 elif nt.startswith("leit. exec") or nt.startswith("leit exec"):
@@ -368,9 +373,23 @@ def _extract_matriz_pdf_to_010_grid(
                 grid.append(out_row)
                 continue
 
-            for x, txt in row:
-                col_idx = closest_col(x)
-                out_row[col_idx] = f"{out_row[col_idx]} {txt}".strip() if out_row[col_idx] else txt
+            mapped = [(closest_col(x), txt) for x, txt in row]
+            has_med = 1 in anchors and any(c == 1 and t.strip() != "" for c, t in mapped)
+            has_treg = 2 in anchors and any(c == 2 and t.strip() != "" for c, t in mapped)
+            for col_idx, txt in mapped:
+                target_col = col_idx
+                if (
+                    has_med
+                    and has_treg
+                    and target_col in (4, 6)
+                    and (
+                        re.match(r"^\d{1,2}[/\-.]\d{1,2}[/\-.]\d{2,4}$", txt.strip())
+                        or re.match(r"^\d{4}[/\-]\d{1,2}[/\-]\d{1,2}$", txt.strip())
+                    )
+                    and not out_row[5]
+                ):
+                    target_col = 5
+                out_row[target_col] = f"{out_row[target_col]} {txt}".strip() if out_row[target_col] else txt
             if any(c != "" for c in out_row):
                 grid.append(out_row)
 
@@ -708,11 +727,29 @@ def _insert_cells_shift_down(grid: list[list[str]], col1: int, start_row1: int, 
         grid[r][c_idx] = ""
 
 
-def _detect_prefer_mdy(raw_dates: list[str]) -> bool:
+def _extract_date_pattern(raw: str) -> str:
+    trimmed = (raw or "").strip()
+    if not trimmed:
+        return ""
+    if re.match(r"^\d{5}(\.\d+)?$", trimmed):
+        return trimmed
+    m_iso = re.search(r"(\d{4})[/-](\d{1,2})[/-](\d{1,2})", trimmed)
+    if m_iso:
+        return m_iso.group(0)
+    m_slash = re.search(r"(\d{1,2})\s*[/\-.]\s*(\d{1,2})\s*[/\-.]\s*(\d{2,4})", trimmed)
+    if m_slash:
+        return f"{m_slash.group(1)}/{m_slash.group(2)}/{m_slash.group(3)}"
+    return ""
+
+
+def _detect_prefer_mdy(raw_dates: list[str], is_pdf_source: bool = False) -> bool:
+    if is_pdf_source:
+        return True
     has_p1_over_12 = False
     has_p2_over_12 = False
     for raw in raw_dates:
-        m = re.match(r"^(\d{1,2})[/-](\d{1,2})[/-](\d{2,4})", raw.strip())
+        clean = _extract_date_pattern(raw) or raw.strip()
+        m = re.match(r"^(\d{1,2})[/\-.](\d{1,2})[/\-.](\d{2,4})", clean)
         if not m:
             continue
         p1, p2 = int(m.group(1)), int(m.group(2))
@@ -728,7 +765,7 @@ def _detect_prefer_mdy(raw_dates: list[str]) -> bool:
 
 
 def _format_date_ddmmyyyy(raw: str, prefer_mdy: bool) -> str:
-    trimmed = raw.strip()
+    trimmed = (raw or "").strip()
     if not trimmed:
         return ""
     if re.match(r"^\d{5}(\.\d+)?$", trimmed):
@@ -736,22 +773,24 @@ def _format_date_ddmmyyyy(raw: str, prefer_mdy: bool) -> str:
         if 25000 <= serial <= 80000:
             dt = datetime(1899, 12, 30) + timedelta(days=serial)
             return f"{dt.day:02d}/{dt.month:02d}/{dt.year}"
-    m_iso = re.match(r"^(\d{4})[/-](\d{1,2})[/-](\d{1,2})", trimmed)
+    m_iso = re.search(r"(\d{4})[/-](\d{1,2})[/-](\d{1,2})", trimmed)
     if m_iso:
         return f"{int(m_iso.group(3)):02d}/{int(m_iso.group(2)):02d}/{m_iso.group(1)}"
-    m = re.match(r"^(\d{1,2})[/-](\d{1,2})[/-](\d{2,4})", trimmed)
+    m = re.search(r"(\d{1,2})\s*[/\-.]\s*(\d{1,2})\s*[/\-.]\s*(\d{2,4})", trimmed)
     if not m:
         return trimmed
     p1, p2 = int(m.group(1)), int(m.group(2))
     yyyy = f"20{m.group(3)}" if len(m.group(3)) == 2 else m.group(3).zfill(4)
-    if p1 > 12:
+    if p1 > 12 and 1 <= p2 <= 12:
         day, month = p1, p2
-    elif p2 > 12:
+    elif p2 > 12 and 1 <= p1 <= 12:
         month, day = p1, p2
     elif prefer_mdy:
         month, day = p1, p2
     else:
         day, month = p1, p2
+    if not (1 <= month <= 12 and 1 <= day <= 31):
+        return trimmed
     return f"{day:02d}/{month:02d}/{yyyy}"
 
 
@@ -994,6 +1033,7 @@ def parte_tres_relatorio_final(
     raw_original_grid: Optional[list[list[str]]] = None,
     filtered_orig_indices: Optional[list[int]] = None,
     orig_header_idx: int = -1,
+    is_pdf_source: bool = False,
 ) -> tuple[bytes, dict[str, int]]:
     grid = [list(header_row), *[list(r) for r in filtered_rows]]
     _ensure_rect(grid, max(16, max((len(r) for r in grid), default=16)))
@@ -1138,7 +1178,10 @@ def parte_tres_relatorio_final(
                 p3_ab[u] = m
         warnings.append("Tabela completa do tratamento.")
 
-    prefer_mdy = _detect_prefer_mdy([r[src_data] for r in grid[1:] if r[src_data].strip()])
+    prefer_mdy = _detect_prefer_mdy([r[src_data] for r in grid[1:] if r[src_data].strip()], is_pdf_source=is_pdf_source)
+    first_raw_date = ""
+    first_converted_date = ""
+    converted_dates_count = 0
 
     records = []
     for idx, row in enumerate(grid[1:]):
@@ -1152,7 +1195,14 @@ def parte_tres_relatorio_final(
         matr = p3_ab.get(rz) or leit_fallback
         tipo = classify_tipo_from_rz_ul_lv(rz)
         cod = row[src_cod].strip()
-        data = _format_date_ddmmyyyy(row[src_data], prefer_mdy)
+        raw_date_cell = row[src_data].strip()
+        data = _format_date_ddmmyyyy(raw_date_cell, prefer_mdy)
+        if raw_date_cell:
+            if not first_raw_date:
+                first_raw_date = raw_date_cell
+                first_converted_date = data
+            if re.match(r"^\d{2}/\d{2}/\d{4}$", data):
+                converted_dates_count += 1
         hora = row[src_hora].strip()
         endereco = row[src_endereco].strip()
         ant_raw = row[src_ant].strip()
@@ -1195,6 +1245,9 @@ def parte_tres_relatorio_final(
         )
 
     records.sort(key=lambda x: x["sort_key"])
+    print(f"[DATA] Primeira data antes da conversão: {first_raw_date or '(vazio)'}")
+    print(f"[DATA] Primeira data após a conversão: {first_converted_date or '(vazio)'}")
+    print(f"[DATA] Total de datas convertidas com sucesso: {converted_dates_count}")
     print(f"[DIAG] Etapa 3 concluída: {len(records)} linhas")
     print(f"[DIAG] Tabela final montada: {len(records)} linhas x {len(final_headers)} colunas")
 
@@ -2768,7 +2821,11 @@ def _patch_xlsm_zip_rgeral(
     controle_horario: Optional[list[dict[str, str]]] = None,
 ) -> tuple[bytes, bool, bool, str, list[str], list[str], int, int, bool, list[dict[str, str]]]:
     text_preserving_cols = {1, 2, 3, 4, 5, 9, 10, 11, 19}
-    hr_rows = controle_horario if controle_horario is not None else build_controle_horario_rows(records)
+    raw_hr_rows = controle_horario if controle_horario is not None else build_controle_horario_rows(records)
+    hr_rows = sorted(
+        raw_hr_rows,
+        key=lambda r: (str(r.get("matricula") or "").strip().lower(), _date_sort_key(str(r.get("data") or ""))),
+    )
     with zipfile.ZipFile(io.BytesIO(modelo_bytes), "r") as zin:
         entries = {name: zin.read(name) for name in zin.namelist()}
 
@@ -2957,18 +3014,50 @@ def _patch_xlsm_zip_rgeral(
         )
     entries[sheet_path] = sheet_xml.encode("utf-8")
 
-    # Helper para aplicar negrito/texto em xl/styles.xml quando necessário para aba Hr
+    # Helper para aplicar negrito/texto e remover preenchimento vermelho em xl/styles.xml para aba Hr
     bold_hr_header_s: Optional[str] = None
     plain_hr_text_s: Optional[str] = None
+    red_style_ids: set[str] = set()
+    clean_hr_style_map: dict[str, str] = {}
+
+    def _is_red_fill_xml(fill_xml: str) -> bool:
+        pf_m = re.search(r"<patternFill\b([^>]*?)(?:/>|>([\s\S]*?)</patternFill>)", fill_xml)
+        if not pf_m:
+            return False
+        pt_m = re.search(r'\bpatternType="([^"]*)"', pf_m.group(1))
+        pt = (pt_m.group(1) if pt_m else "").lower()
+        if not pt or pt in {"none", "gray125"}:
+            return False
+        inner = pf_m.group(2) or ""
+        for ct in re.findall(r"<(?:fgColor|bgColor)\b[^>]*?/?>", inner):
+            rgb_m = re.search(r'\brgb="([^"]*)"', ct)
+            if rgb_m:
+                hx = rgb_m.group(1).strip().lstrip("#")
+                hex6 = hx[2:] if len(hx) == 8 else (hx if len(hx) == 6 else "")
+                if re.fullmatch(r"[0-9a-fA-F]{6}", hex6):
+                    rv, gv, bv = int(hex6[0:2], 16), int(hex6[2:4], 16), int(hex6[4:6], 16)
+                    if rv >= 160 and (rv - gv) >= 40 and (rv - bv) >= 40:
+                        return True
+            idx_m = re.search(r'\bindexed="([^"]*)"', ct)
+            if idx_m and idx_m.group(1) in {"2", "10"}:
+                return True
+        return False
+
     if "xl/styles.xml" in entries:
         styles_xml = entries["xl/styles.xml"].decode("utf-8")
         xfs_m = re.search(r"(<cellXfs\b([^>]*)>)([\s\S]*?)(<\/cellXfs>)", styles_xml)
         fonts_m = re.search(r"(<fonts\b([^>]*)>)([\s\S]*?)(<\/fonts>)", styles_xml)
+        fills_m = re.search(r"(<fills\b([^>]*)>)([\s\S]*?)(<\/fills>)", styles_xml)
         if xfs_m:
             xf_list = [xm.group(0) for xm in re.finditer(r"<xf\b[^>]*?(?:\/>|>[\s\S]*?<\/xf>)", xfs_m.group(3))]
             font_list = (
                 [fm.group(0) for fm in re.finditer(r"<font\b[^>]*?(?:\/>|>[\s\S]*?<\/font>)", fonts_m.group(3))]
                 if fonts_m
+                else []
+            )
+            fill_list = (
+                [flm.group(0) for flm in re.finditer(r"<fill\b[^>]*?(?:\/>|>[\s\S]*?<\/fill>)", fills_m.group(3))]
+                if fills_m
                 else []
             )
             styles_dirty = False
@@ -2981,6 +3070,25 @@ def _patch_xlsm_zip_rgeral(
                 plain_hr_text_s = str(len(xf_list))
                 xf_list.append('<xf numFmtId="49" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>')
                 styles_dirty = True
+
+            for idx, xf_item in enumerate(xf_list):
+                fid_m = re.search(r'\bfillId="(\d+)"', xf_item)
+                if fid_m:
+                    fidx = int(fid_m.group(1))
+                    if 0 <= fidx < len(fill_list) and _is_red_fill_xml(fill_list[fidx]):
+                        s_id = str(idx)
+                        red_style_ids.add(s_id)
+                        open_m = re.match(r"^<xf\b([^>]*?)(\/>|>)", xf_item)
+                        if open_m:
+                            na = _set_xml_attr(open_m.group(1), "numFmtId", "49")
+                            na = _set_xml_attr(na, "applyNumberFormat", "1")
+                            na = _set_xml_attr(na, "fillId", "0")
+                            na = _set_xml_attr(na, "applyFill", "0")
+                            rest = xf_item[open_m.end():]
+                            clean_id = str(len(xf_list))
+                            xf_list.append(f"<xf {na.strip()}{open_m.group(2)}{rest}")
+                            clean_hr_style_map[s_id] = clean_id
+                            styles_dirty = True
 
             if font_list:
                 src_font = font_list[0]
@@ -3076,10 +3184,33 @@ def _patch_xlsm_zip_rgeral(
         raise CemigValidationError("Tag <sheetData> não encontrada na aba Hr.")
 
     hr_existing_rows: dict[int, str] = {}
+    hr_existing_attrs: dict[int, str] = {}
     for rm in re.finditer(r"<row\b([^>]*?)(?:/>|>[\s\S]*?</row>)", hr_sd_m.group(0)):
         r_m = re.search(r'\br="(\d+)"', rm.group(1))
         if r_m:
-            hr_existing_rows[int(r_m.group(1))] = rm.group(0)
+            rn = int(r_m.group(1))
+            hr_existing_rows[rn] = rm.group(0)
+            hr_existing_attrs[rn] = rm.group(1)
+
+    all_hr_samples: list[tuple[str, dict[int, Optional[str]], bool]] = []
+    for r_num in sorted(r for r in hr_existing_rows if r >= 6):
+        c_map = _extract_row_cells(hr_existing_rows[r_num])
+        col_styles: dict[int, Optional[str]] = {}
+        has_any_s = False
+        has_red = False
+        for c_idx in range(1, len(CONTROLE_HORARIO_HEADERS) + 1):
+            sa = c_map.get(c_idx, (None, ""))[0]
+            if sa is not None:
+                has_any_s = True
+                if sa in red_style_ids:
+                    has_red = True
+            col_styles[c_idx] = sa
+        if has_any_s:
+            all_hr_samples.append((hr_existing_attrs.get(r_num, ""), col_styles, has_red))
+        if len(all_hr_samples) >= 6:
+            break
+    non_red_hr_samples = [s for s in all_hr_samples if not s[2]]
+    template_hr_samples = (non_red_hr_samples if non_red_hr_samples else all_hr_samples)[:2]
 
     hr_rebuilt: list[str] = []
     hr_max_row_written = 5
@@ -3099,28 +3230,38 @@ def _patch_xlsm_zip_rgeral(
             hr_hdr_cells.append(f'<c r="{ref}"{s_attr} t="inlineStr"><is><t>{xml_escape(h_name)}</t></is></c>')
         hr_rebuilt.append(f'<row r="5" spans="1:5">{"".join(hr_hdr_cells)}</row>')
 
-    for idx_ch, ch in enumerate(hr_rows, start=6):
+    for offset_ch, ch in enumerate(hr_rows):
+        idx_ch = 6 + offset_ch
         hr_max_row_written = idx_ch
         row_vals = [ch["matricula"], ch["data"], ch["hora_inicial"], ch["hora_final"], ch["tempo_servico"]]
         prev_cells = _extract_row_cells(hr_existing_rows[idx_ch]) if idx_ch in hr_existing_rows else {}
+        fallback_sample = template_hr_samples[offset_ch % len(template_hr_samples)] if template_hr_samples else None
         cells_xml = []
         for c_idx, val in enumerate(row_vals, start=1):
             ref = f"{get_column_letter(c_idx)}{idx_ch}"
             orig_s = prev_cells.get(c_idx, (None, ""))[0]
-            use_s = orig_s if orig_s is not None else plain_hr_text_s
+            if orig_s is None and fallback_sample is not None:
+                orig_s = fallback_sample[1].get(c_idx)
+            if orig_s is not None and orig_s in red_style_ids and fallback_sample is not None:
+                fb_s = fallback_sample[1].get(c_idx)
+                if fb_s is not None and fb_s not in red_style_ids:
+                    orig_s = fb_s
+            use_s = clean_hr_style_map.get(orig_s, orig_s) if orig_s is not None else plain_hr_text_s
             s_attr = f' s="{use_s}"' if use_s is not None else ""
             sval = str(val or "")
             if sval != "":
                 cells_xml.append(
                     f'<c r="{ref}"{s_attr} t="inlineStr"><is><t xml:space="preserve">{xml_escape(sval)}</t></is></c>'
                 )
-            elif orig_s is not None:
+            elif use_s is not None:
                 cells_xml.append(f'<c r="{ref}"{s_attr}/>')
         for c_idx in sorted(prev_cells):
             if c_idx > len(CONTROLE_HORARIO_HEADERS):
                 hr_max_col_used = max(hr_max_col_used, c_idx)
                 cells_xml.append(prev_cells[c_idx][1])
-        hr_rebuilt.append(f'<row r="{idx_ch}" spans="1:5">{"".join(cells_xml)}</row>')
+        base_r_attrs = hr_existing_attrs.get(idx_ch) or (fallback_sample[0] if fallback_sample is not None else "")
+        r_attrs = _set_xml_attr(base_r_attrs, "r", str(idx_ch)).strip() if base_r_attrs else f'r="{idx_ch}" spans="1:5"'
+        hr_rebuilt.append(f'<row {r_attrs}>{"".join(cells_xml)}</row>')
 
     for r_num in sorted(r for r in hr_existing_rows if r >= 6 + len(hr_rows)):
         prev_cells = _extract_row_cells(hr_existing_rows[r_num])
@@ -3132,6 +3273,106 @@ def _patch_xlsm_zip_rgeral(
 
     new_hr_sd = f'<sheetData>{"".join(hr_rebuilt)}</sheetData>'
     hr_sheet_xml = hr_sheet_xml[: hr_sd_m.start()] + new_hr_sd + hr_sheet_xml[hr_sd_m.end() :]
+
+    def _update_range_end(ref_str: str, target_end: int) -> Optional[str]:
+        parts = ref_str.split(":")
+        if len(parts) != 2:
+            return None
+        m1 = re.match(r"^([A-Za-z]+)(\d+)$", parts[0].strip())
+        m2 = re.match(r"^([A-Za-z]+)(\d+)$", parts[1].strip())
+        if not m1 or not m2:
+            return None
+        c1 = openpyxl.utils.column_index_from_string(m1.group(1).upper())
+        r1 = int(m1.group(2))
+        if c1 > 5 or r1 > 6:
+            return None
+        return f"{m1.group(1).upper()}{r1}:{m2.group(1).upper()}{max(target_end, r1)}"
+
+    hr_table_end = max(5 + len(hr_rows), 6)
+    hr_sheet_xml = re.sub(
+        r"<autoFilter\b([^>]*?)(/?)>",
+        lambda m: (
+            f'<autoFilter {_set_xml_attr(m.group(1), "ref", nr).strip()}{m.group(2)}>'
+            if (rm := re.search(r'\bref="([^"]*)"', m.group(1))) and (nr := _update_range_end(rm.group(1), hr_table_end))
+            else m.group(0)
+        ),
+        hr_sheet_xml,
+    )
+
+    if "<tableParts" in hr_sheet_xml and hr_sheet_path:
+        s_dir, _, s_file = hr_sheet_path.rpartition("/")
+        s_rels_path = f"{s_dir}/_rels/{s_file}.rels"
+        if s_rels_path in entries:
+            s_rels_xml = entries[s_rels_path].decode("utf-8")
+            s_rel_map: dict[str, str] = {}
+            for rm in re.finditer(r"<Relationship\b([^>]*?)/?>", s_rels_xml):
+                sid_m = re.search(r'\bId="([^"]*)"', rm.group(1))
+                stgt_m = re.search(r'\bTarget="([^"]*)"', rm.group(1))
+                if sid_m and stgt_m:
+                    s_rel_map[sid_m.group(1)] = stgt_m.group(1)
+            for tpm in re.finditer(r"<tablePart\b([^>]*?)/>", hr_sheet_xml):
+                rid_m = re.search(r'\b(?:r:)?id="([^"]*)"', tpm.group(1))
+                if not rid_m or rid_m.group(1) not in s_rel_map:
+                    continue
+                tgt = s_rel_map[rid_m.group(1)].lstrip("/")
+                t_path = tgt if tgt.startswith("xl/") else (f"xl/{tgt[3:]}" if tgt.startswith("../") else f"{s_dir}/{tgt}")
+                if t_path in entries:
+                    t_xml = entries[t_path].decode("utf-8")
+                    t_xml = re.sub(
+                        r"<table\b([^>]*?)>",
+                        lambda tm: (
+                            f'<table {_set_xml_attr(tm.group(1), "ref", nr).strip()}>'
+                            if (rm := re.search(r'\bref="([^"]*)"', tm.group(1))) and (nr := _update_range_end(rm.group(1), hr_table_end))
+                            else tm.group(0)
+                        ),
+                        t_xml,
+                        count=1,
+                    )
+                    t_xml = re.sub(
+                        r"<autoFilter\b([^>]*?)(/?)>",
+                        lambda am: (
+                            f'<autoFilter {_set_xml_attr(am.group(1), "ref", nr).strip()}{am.group(2)}>'
+                            if (rm := re.search(r'\bref="([^"]*)"', am.group(1))) and (nr := _update_range_end(rm.group(1), hr_table_end))
+                            else am.group(0)
+                        ),
+                        t_xml,
+                    )
+                    entries[t_path] = t_xml.encode("utf-8")
+
+    # Congelar linhas 1 a 5 na aba Hr (equivale a ws.freeze_panes = "A6")
+    pane_xml = '<pane ySplit="5" topLeftCell="A6" activePane="bottomLeft" state="frozen"/>'
+    if re.search(r"<sheetViews\b[^>]*>[\s\S]*?</sheetViews>", hr_sheet_xml):
+        def _freeze_sv(sv_m: re.Match[str]) -> str:
+            inner = re.sub(r"<pane\b[^>]*?(?:/>|>[\s\S]*?</pane>)", "", sv_m.group(2))
+            if re.search(r"<sheetView\b([^>]*?)/>", inner):
+                inner = re.sub(
+                    r"<sheetView\b([^>]*?)/>",
+                    rf'<sheetView\1>{pane_xml}<selection pane="bottomLeft" activeCell="A6" sqref="A6"/></sheetView>',
+                    inner,
+                    count=1,
+                )
+            elif re.search(r"<sheetView\b([^>]*?)>", inner):
+                inner = re.sub(r"<sheetView\b([^>]*?)>", rf"<sheetView\1>{pane_xml}", inner, count=1)
+                if "<selection" in inner:
+                    inner = re.sub(
+                        r"<selection\b([^>]*?)(/?)>",
+                        lambda sm: f'<selection {_set_xml_attr(_set_xml_attr(_set_xml_attr(sm.group(1), "pane", "bottomLeft"), "activeCell", "A6"), "sqref", "A6").strip()}{sm.group(2)}>',
+                        inner,
+                        count=1,
+                    )
+                else:
+                    inner = inner.replace("</sheetView>", '<selection pane="bottomLeft" activeCell="A6" sqref="A6"/></sheetView>', 1)
+            return f"{sv_m.group(1)}{inner}{sv_m.group(3)}"
+        hr_sheet_xml = re.sub(r"(<sheetViews\b[^>]*>)([\s\S]*?)(</sheetViews>)", _freeze_sv, hr_sheet_xml, count=1)
+    else:
+        sv_block = f'<sheetViews><sheetView workbookViewId="0">{pane_xml}<selection pane="bottomLeft" activeCell="A6" sqref="A6"/></sheetView></sheetViews>'
+        if "<sheetFormatPr" in hr_sheet_xml:
+            hr_sheet_xml = hr_sheet_xml.replace("<sheetFormatPr", f"{sv_block}<sheetFormatPr", 1)
+        elif "<cols" in hr_sheet_xml:
+            hr_sheet_xml = hr_sheet_xml.replace("<cols", f"{sv_block}<cols", 1)
+        else:
+            hr_sheet_xml = hr_sheet_xml.replace("<sheetData", f"{sv_block}<sheetData", 1)
+
     new_hr_dim = f"A1:{get_column_letter(hr_max_col_used)}{max(hr_max_row_written, 6)}"
     if re.search(r"<dimension\b[^>]*/>", hr_sheet_xml):
         hr_sheet_xml = re.sub(
@@ -3261,6 +3502,9 @@ def fill_relatorio_geral_template_bytes(
         print(f"[RGeral] Dados colados a partir de A3 até T{2 + len(records)}")
     print(f"[Hr] Aba 'Hr' encontrada: {'sim' if hr_sheet_found else 'não'}")
     print(f"[Hr] Linhas copiadas do Controle Horário (a partir da linha 2): {len(hr_rows)}")
+    print("[Hr] Ordenação aplicada: Matricula (A-Z) e Data (crescente)")
+    print("[Hr] Congelamento aplicado: linhas 1 a 5")
+    print("[Hr] Formatação de tabela preservada: sim")
     print(f"[Hr] Dados colados a partir da linha 6 da aba 'Hr' até a linha {len(hr_rows) + 5}")
     print(f"[RGeral] Arquivo gerado: {out_name}, {len(out_bytes)} bytes (modelo enviado: {len(modelo_bytes)} bytes)")
 
@@ -3446,8 +3690,8 @@ def _build_output_workbook(
         for c_idx, val in enumerate(row_values, start=1):
             cell = ws.cell(idx, c_idx, val)
             cell.alignment = align
-            if isinstance(val, str) and (
-                (val.isdigit() and len(val) > 1 and val.startswith("0")) or c_idx in (5, 9)
+            if c_idx in (5, 9, 17) or (
+                isinstance(val, str) and val.isdigit() and len(val) > 1 and val.startswith("0")
             ):
                 cell.number_format = "@"
 
@@ -3464,7 +3708,10 @@ def _build_output_workbook(
     ws.add_table(tab)
 
     for c_idx in range(1, len(final_headers) + 1):
-        ws.column_dimensions[get_column_letter(c_idx)].width = max(len(final_headers[c_idx - 1]) + 4, 14)
+        col_letter = get_column_letter(c_idx)
+        ws.column_dimensions[col_letter].width = max(len(final_headers[c_idx - 1]) + 4, 14)
+        if c_idx in (1, 2, 3, 4, 5, 9, 17):
+            ws.column_dimensions[col_letter].number_format = "@"
 
     controle_horario = build_controle_horario_rows(records)
     ws_ch = wb.create_sheet("Controle Horario")
@@ -3553,6 +3800,7 @@ def process_leitura_3line_grid(
     consistencia_filename: Optional[str] = None,
     nosb_filename: Optional[str] = None,
     fotos_filename: Optional[str] = None,
+    is_pdf_source: bool = False,
 ) -> tuple[bytes, ProcessingReport]:
     raw_rows = len(raw_grid)
     raw_cols = max((len(r) for r in raw_grid), default=0)
@@ -3657,13 +3905,27 @@ def process_leitura_3line_grid(
 
         if col_b != "" and col_c != "":
             flush_active()
+            col5_raw = row[5].strip() if len(row) > 5 else ""
+            col4_raw = row[4].strip() if len(row) > 4 else ""
+            col6_raw = row[6].strip() if len(row) > 6 else ""
+            raw_data_cand = col5_raw
+            if not _extract_date_pattern(raw_data_cand):
+                if _extract_date_pattern(col4_raw):
+                    raw_data_cand = _extract_date_pattern(col4_raw)
+                elif _extract_date_pattern(col6_raw):
+                    raw_data_cand = _extract_date_pattern(col6_raw)
+            hora_cand = _format_hora_hhmm(col6_raw)
+            if (not hora_cand or _extract_date_pattern(col6_raw)) and col5_raw:
+                m_time = re.search(r"(\d{1,2}:\d{2}(?::\d{2})?(?:\s*(?:AM|PM))?)", col5_raw, re.I)
+                if m_time:
+                    hora_cand = _format_hora_hhmm(m_time.group(1))
             active_block = {
                 "inst": col_a,
                 "medidor": col_b,
                 "registro": col_c,
                 "cod": row[3].strip() if len(row) > 3 else "",
-                "raw_data": row[5].strip() if len(row) > 5 else "",
-                "hora": _format_hora_hhmm(row[6].strip() if len(row) > 6 else ""),
+                "raw_data": raw_data_cand,
+                "hora": hora_cand,
                 "a_exec": row[7].strip() if len(row) > 7 else "",
                 "exec": row[8].strip() if len(row) > 8 else "",
                 "ant_raw": row[9].strip() if len(row) > 9 else "",
@@ -3756,12 +4018,15 @@ def process_leitura_3line_grid(
     if p3_grid is None:
         warnings.append("Tabela completa do tratamento.")
 
-    prefer_mdy = _detect_prefer_mdy([b["raw_data"] for b in blocks if b["raw_data"]])
+    prefer_mdy = _detect_prefer_mdy([b["raw_data"] for b in blocks if b["raw_data"]], is_pdf_source=is_pdf_source)
 
     empty_endereco = 0
     empty_qtd_dig = 0
     empty_consumidora = 0
     empty_cliente = 0
+    first_raw_date = ""
+    first_converted_date = ""
+    converted_dates_count = 0
     records: list[dict[str, Any]] = []
 
     for blk in blocks:
@@ -3778,7 +4043,14 @@ def process_leitura_3line_grid(
         ul = extract_ul_from_rz_ul_lv(rz)
         matr = p3_ab.get(rz) or blk["leiturista"] or rz
         tipo = classify_tipo_from_rz_ul_lv(rz)
-        data = _format_date_ddmmyyyy(blk["raw_data"], prefer_mdy)
+        raw_d = blk["raw_data"].strip()
+        data = _format_date_ddmmyyyy(raw_d, prefer_mdy)
+        if raw_d:
+            if not first_raw_date:
+                first_raw_date = raw_d
+                first_converted_date = data
+            if re.match(r"^\d{2}/\d{2}/\d{4}$", data):
+                converted_dates_count += 1
         hora = blk["hora"] or _format_hora_hhmm(blk["aux_full_time"])
         imp = blk["imp_raw"] or "Faturada"
         dig = blk["qtd_dig"] or "N00"
@@ -3817,6 +4089,9 @@ def process_leitura_3line_grid(
             }
         )
 
+    print(f"[DATA] Primeira data antes da conversão: {first_raw_date or '(vazio)'}")
+    print(f"[DATA] Primeira data após a conversão: {first_converted_date or '(vazio)'}")
+    print(f"[DATA] Total de datas convertidas com sucesso: {converted_dates_count}")
     print(f"[DIAG] Linhas com Endereço vazio: {empty_endereco} (deve ser 0)")
     print(f"[DIAG] Linhas com Qtd Dig. vazio: {empty_qtd_dig} (deve ser 0)")
     print(f"[DIAG] Linhas com Consumidora vazio: {empty_consumidora}")
@@ -3865,7 +4140,8 @@ def process_matriz_bytes(
     warnings: list[str] = []
     allowed = allowed_leituristas or DEFAULT_ALLOWED_LEITURISTAS
 
-    if _is_pdf_bytes(matriz_bytes, matriz_filename):
+    is_pdf_source = _is_pdf_bytes(matriz_bytes, matriz_filename)
+    if is_pdf_source:
         raw_grid = _extract_matriz_pdf_to_010_grid(matriz_bytes, matriz_filename)
         embedded_p3 = None
     else:
@@ -3887,6 +4163,7 @@ def process_matriz_bytes(
             consistencia_filename=consistencia_filename,
             nosb_filename=nosb_filename,
             fotos_filename=fotos_filename,
+            is_pdf_source=is_pdf_source,
         )
 
     raw_rows = len(raw_grid)
@@ -3923,6 +4200,7 @@ def process_matriz_bytes(
         raw_original_grid=raw_original_grid,
         filtered_orig_indices=filtered_orig_indices,
         orig_header_idx=orig_header_idx,
+        is_pdf_source=is_pdf_source,
     )
 
     report = ProcessingReport(

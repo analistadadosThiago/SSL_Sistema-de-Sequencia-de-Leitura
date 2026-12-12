@@ -673,8 +673,11 @@ function calibrateMatrizAnchors(rows: TextRow[]): ColumnXAnchor[] {
       if (!anchorByCol.has(3)) anchorByCol.set(3, x);
     } else if (clean === 'c') {
       if (!anchorByCol.has(4)) anchorByCol.set(4, x);
-    } else if (clean === 'data') {
+    } else if (clean === 'data' || clean === 'data leitura' || clean === 'dt.' || clean === 'dt') {
       if (!anchorByCol.has(5)) anchorByCol.set(5, x);
+    } else if (clean === 'data hora' || clean === 'data/hora') {
+      if (!anchorByCol.has(5)) anchorByCol.set(5, x);
+      if (!anchorByCol.has(6)) anchorByCol.set(6, x + 48);
     } else if (clean === 'hora' || clean === 'endereco') {
       if (!anchorByCol.has(6)) anchorByCol.set(6, x);
     } else if (clean === 'a exec.' || clean === 'a exec') {
@@ -862,8 +865,19 @@ export async function extractMatrizPdfTo010Grid(
         : false;
 
       if (hasMedidorCol && hasTRegCol) {
+        const isDateToken = (txt: string): boolean => {
+          const t = txt.trim();
+          return (
+            /^\d{1,2}[\/\-\.]\d{1,2}[\/\-\.]\d{2,4}$/.test(t) ||
+            /^\d{4}[\/\-]\d{1,2}[\/\-]\d{1,2}$/.test(t)
+          );
+        };
         for (const { tok, colIdx } of mappedTokens) {
-          outRow[colIdx] = outRow[colIdx] ? `${outRow[colIdx]} ${tok.text}` : tok.text;
+          let targetCol = colIdx;
+          if ((targetCol === 4 || targetCol === 6) && isDateToken(tok.text) && !outRow[5]) {
+            targetCol = 5;
+          }
+          outRow[targetCol] = outRow[targetCol] ? `${outRow[targetCol]} ${tok.text}` : tok.text;
         }
       } else {
         // Linha auxiliar (Endereço longo, Hora completa AM/PM, Consumidora, Cliente CPF/CNPJ, Qtd Dig.)

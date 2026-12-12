@@ -13,6 +13,7 @@ import {
   extractULFromRzUlLv,
   processCemigWorkbook,
 } from '../server/cemigProcessor.ts';
+import { fillRGeralTemplateOOXML } from '../server/rGeralTemplateFiller.ts';
 import { generateSampleCemigMatrizBuffer } from '../server/sampleCemigGenerator.ts';
 
 async function runTests() {
@@ -784,6 +785,9 @@ async function runTests() {
   const wsAutoHr = filledWb.getWorksheet('Hr')!;
   assert.ok(wsAutoHr, 'Aba Hr deve ser criada automaticamente quando ausente no modelo');
   assert.equal(wsAutoHr.hasMerges, false, 'Aba Hr criada automaticamente não deve ter mesclagens');
+  assert.equal(wsAutoHr.views?.[0]?.state, 'frozen', 'Aba Hr criada automaticamente deve ter congelamento');
+  assert.equal(wsAutoHr.views?.[0]?.ySplit, 5, 'Aba Hr criada automaticamente deve congelar linhas 1 a 5');
+  assert.equal(wsAutoHr.views?.[0]?.topLeftCell, 'A6', 'Congelamento da aba Hr deve iniciar em A6');
   const autoHrHdr = Array.from({ length: 5 }, (_, idx) => wsAutoHr.getRow(5).getCell(idx + 1).value);
   assert.deepEqual(autoHrHdr, ['Matricula', 'Data', 'Hora inicial', 'Hora Final', 'Tempo de Serviço']);
   for (let c = 1; c <= 5; c++) {
@@ -1097,6 +1101,9 @@ async function runTests() {
     'Abas originais incluindo Hr devem manter ordem exata sem duplicar Hr',
   );
   const hrWsOut = hrOutGeralWb.getWorksheet('Hr')!;
+  assert.equal(hrWsOut.views?.[0]?.state, 'frozen', 'Aba Hr existente deve ter painel congelado');
+  assert.equal(hrWsOut.views?.[0]?.ySplit, 5, 'Aba Hr existente deve congelar linhas 1 a 5');
+  assert.equal(hrWsOut.views?.[0]?.topLeftCell, 'A6', 'Congelamento da aba Hr deve apontar para A6');
   assert.equal(hrWsOut.getRow(1).getCell(1).value, 'RELATÓRIO DE CONTROLE HORÁRIO', 'Linha 1 da aba Hr preservada');
   assert.equal(hrWsOut.getRow(4).getCell(1).value, 'MANTIDO ACIMA DA LINHA 6', 'Linha 4 da aba Hr preservada');
   assert.deepEqual(
@@ -1126,7 +1133,116 @@ async function runTests() {
     'Macros vbaProject.bin preservadas ao atualizar Hr e RGeral',
   );
 
-  console.log('✅ Todos os testes (Planilha Modelo .xlsm/.xlsx multi-abas + RGeral A3 + Aba Hr linha 6 + PivotTables + Gráficos + Macros) passaram!');
+  // 14c. Testar herança de estilo de tabela (bordas, listras, sem preenchimento vermelho), atualização de <tableParts> e ordenação alfabética A-Z + Data crescente na aba Hr
+  const tblTplWb = new ExcelJS.Workbook();
+  tblTplWb.addWorksheet('RGeral').getRow(1).getCell(1).value = 'INSTALAÇÃO';
+  const tblHrWs = tblTplWb.addWorksheet('Hr');
+  tblHrWs.getCell('A1').value = 'CONTROLE HORÁRIO MODELO';
+  CONTROLE_HORARIO_HEADERS.forEach((h, i) => {
+    const c = tblHrWs.getRow(5).getCell(i + 1);
+    c.value = h;
+    c.font = { bold: true, color: { argb: 'FFFFFFFF' } };
+    c.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1E3A8A' } };
+  });
+  // Linha 6 de exemplo: bordas finas, fundo claro (listra par)
+  for (let col = 1; col <= 5; col++) {
+    const c6 = tblHrWs.getRow(6).getCell(col);
+    c6.value = `EX6_${col}`;
+    c6.border = {
+      top: { style: 'thin' },
+      bottom: { style: 'thin' },
+      left: { style: 'thin' },
+      right: { style: 'thin' },
+    };
+    c6.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF8FAFC' } };
+    c6.alignment = { horizontal: 'center' };
+  }
+  // Linha 7 de exemplo: bordas finas, listra ímpar azul-claro, porém célula 5 com preenchimento vermelho antigo (deve ser removido!)
+  for (let col = 1; col <= 5; col++) {
+    const c7 = tblHrWs.getRow(7).getCell(col);
+    c7.value = `EX7_${col}`;
+    c7.border = {
+      top: { style: 'thin' },
+      bottom: { style: 'thin' },
+      left: { style: 'thin' },
+      right: { style: 'thin' },
+    };
+    c7.fill = {
+      type: 'pattern',
+      pattern: 'solid',
+      fgColor: { argb: col === 5 ? 'FFFFC7CE' : 'FFE2E8F0' },
+    };
+    c7.alignment = { horizontal: 'center' };
+  }
+  const tblBaseBuf = Buffer.from(await tblTplWb.xlsx.writeBuffer());
+  const tblZip = await JSZip.loadAsync(tblBaseBuf);
+  // Adicionar uma tabela estruturada (<tableParts> -> xl/tables/table1.xml) cobrindo A5:E7 na aba Hr (sheet2.xml)
+  const hrSheetPathInTpl = 'xl/worksheets/sheet2.xml';
+  let hrTplXml = await tblZip.file(hrSheetPathInTpl)!.async('string');
+  hrTplXml = hrTplXml.replace('</worksheet>', '<tableParts count="1"><tablePart r:id="rIdTbl1"/></tableParts></worksheet>');
+  tblZip.file(hrSheetPathInTpl, hrTplXml);
+  tblZip.file(
+    'xl/worksheets/_rels/sheet2.xml.rels',
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdTbl1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/table" Target="../tables/table1.xml"/></Relationships>',
+  );
+  tblZip.file(
+    'xl/tables/table1.xml',
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><table xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" id="1" name="TabelaHr" displayName="TabelaHr" ref="A5:E7" totalsRowShown="0"><autoFilter ref="A5:E7"/><tableColumns count="5"><tableColumn id="1" name="Matricula"/><tableColumn id="2" name="Data"/><tableColumn id="3" name="Hora inicial"/><tableColumn id="4" name="Hora Final"/><tableColumn id="5" name="Tempo de Serviço"/></tableColumns><tableStyleInfo name="TableStyleMedium2" showFirstColumn="0" showLastColumn="0" showRowStripes="1" showColumnStripes="0"/></table>',
+  );
+  let tblCt = await tblZip.file('[Content_Types].xml')!.async('string');
+  tblCt = tblCt.replace(
+    '</Types>',
+    '<Override PartName="/xl/tables/table1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml"/></Types>',
+  );
+  tblZip.file('[Content_Types].xml', tblCt);
+  const tblTplBuf = await tblZip.generateAsync({ type: 'nodebuffer' });
+
+  // Passar 4 linhas propositalmente fora de ordem para validar ordenação A-Z + Data crescente + herança de estilos nas linhas 8 e 9
+  const tblRes = await fillRGeralTemplateOOXML({
+    modeloBuffer: tblTplBuf,
+    modeloFileName: 'Modelo_Tabela_Hr.xlsx',
+    records: [],
+    hrRows: [
+      { matricula: 'Z09', data: '10/11/2026', horaInicial: '08:00', horaFinal: '12:00', tempoServico: '04:00' },
+      { matricula: 'A10', data: '18/11/2026', horaInicial: '07:30', horaFinal: '15:30', tempoServico: '08:00' },
+      { matricula: 'A10', data: '05/11/2026', horaInicial: '08:15', horaFinal: '16:15', tempoServico: '08:00' },
+      { matricula: 'A2', data: '01/11/2026', horaInicial: '09:00', horaFinal: '17:00', tempoServico: '08:00' },
+    ],
+  });
+
+  const tblOutZip = await JSZip.loadAsync(tblRes.buffer);
+  const updatedTableXml = await tblOutZip.file('xl/tables/table1.xml')!.async('string');
+  assert.ok(updatedTableXml.includes('ref="A5:E9"'), 'Tabela estruturada da aba Hr deve expandir ref de A5:E7 para A5:E9');
+
+  const tblOutWb = new ExcelJS.Workbook();
+  await tblOutWb.xlsx.load(new Uint8Array(tblRes.buffer).buffer);
+  const tblOutHr = tblOutWb.getWorksheet('Hr')!;
+  assert.equal(tblOutHr.views?.[0]?.state, 'frozen');
+  assert.equal(tblOutHr.views?.[0]?.ySplit, 5);
+  assert.equal(tblOutHr.views?.[0]?.topLeftCell, 'A6');
+  // Ordem alfabética A-Z: A10 (05/11) -> A10 (18/11) -> A2 (01/11) -> Z09 (10/11)
+  assert.deepEqual(
+    [6, 7, 8, 9].map((r) => [tblOutHr.getRow(r).getCell(1).value, tblOutHr.getRow(r).getCell(2).value]),
+    [
+      ['A10', '05/11/2026'],
+      ['A10', '18/11/2026'],
+      ['A2', '01/11/2026'],
+      ['Z09', '10/11/2026'],
+    ],
+    'Aba Hr deve ordenar por Matricula (A-Z) e Data (crescente)',
+  );
+  // Verificar que todas as linhas (inclusive 8 e 9 que excederam as 2 linhas de exemplo) herdaram borda/alinhamento e NÃO têm cor vermelha
+  for (let r = 6; r <= 9; r++) {
+    for (let col = 1; col <= 5; col++) {
+      const cell = tblOutHr.getRow(r).getCell(col);
+      assert.equal(cell.border?.top?.style, 'thin', `Linha ${r} col ${col} deve herdar borda da tabela`);
+      assert.equal(cell.alignment?.horizontal, 'center', `Linha ${r} col ${col} deve herdar alinhamento da tabela`);
+      const fillObj = cell.fill as { fgColor?: { argb?: string } } | undefined;
+      assert.notEqual(fillObj?.fgColor?.argb?.toUpperCase(), 'FFFFC7CE', `Linha ${r} col ${col} NÃO pode ter preenchimento vermelho`);
+    }
+  }
+
+  console.log('✅ Todos os testes (Planilha Modelo .xlsm/.xlsx multi-abas + RGeral A3 + Aba Hr linha 6 + Ordenação + Tabela + Congelamento + Macros) passaram!');
 
   console.log('15. Testando importação via PDF (Matriz 010.xlsx, Consistencia/Nosb/Fotos VBA, PDF errado e PDF escaneado)...');
 
@@ -2779,6 +2895,182 @@ async function runTests() {
   );
 
   console.log('✅ Teste 15 (Importação PDF Matriz + Consistencia/Nosb/Fotos VBA + Multi-página + Paridade + Validação de erros) passou!');
+
+  console.log('16. Testando conversão obrigatória da coluna DATA (MM/DD/YYYY -> dd/mm/aaaa texto) em PDF e Excel...');
+  const mdyPdfPage = [
+    { y: 565, cells: [{ x: MX[0], text: 'CEMIG Distribuição S.A.' }, { x: MX[11], text: 'Pág. 1/1' }] },
+    { y: 552, cells: [{ x: MX[0], text: 'Seqüência de Leitura Executada' }] },
+    { y: 538, cells: [{ x: MX[0], text: 'Unidade de Leitura: 09102801' }] },
+    { y: 525, cells: [{ x: MX[0], text: 'Leiturista: 5JL' }] },
+    {
+      y: 508,
+      cells: [
+        { x: MX[0], text: 'Unidade' },
+        { x: MX[1], text: 'Medidor' },
+        { x: MX[2], text: 'T. Reg' },
+        { x: MX[3], text: 'OC' },
+        { x: MX[4], text: 'C' },
+        { x: MX[5], text: 'Data' },
+        { x: MX[6], text: 'Hora' },
+        { x: MX[7], text: 'A Exec.' },
+        { x: MX[8], text: 'Exec.' },
+        { x: MX[9], text: 'Leit. Ant.' },
+        { x: MX[10], text: 'Leit. Exec' },
+        { x: MX[11], text: 'Imp.' },
+        { x: MX[12], text: 'Apres.' },
+      ],
+    },
+    { y: 496, cells: [{ x: MX[0], text: 'Consumidora' }] },
+    {
+      y: 484,
+      cells: [
+        { x: MX[0], text: 'Cliente' },
+        { x: MX[6], text: 'Endereço' },
+        { x: MX[12], text: 'Qtd Dig.' },
+      ],
+    },
+    // Caso principal: 11/12/2026 (MM/DD/YYYY) -> deve virar 12/11/2026
+    {
+      y: 465,
+      cells: [
+        { x: MX[0], text: '2.796.450.030-02' },
+        { x: MX[1], text: 'MED_US_1' },
+        { x: MX[2], text: '03' },
+        { x: MX[3], text: '1800' },
+        { x: MX[5], text: '11/12/2026' },
+        { x: MX[6], text: '09:11' },
+        { x: MX[7], text: '1' },
+        { x: MX[8], text: '1' },
+        { x: MX[9], text: '100' },
+        { x: MX[10], text: '120' },
+        { x: MX[12], text: '00' },
+      ],
+    },
+    { y: 453, cells: [{ x: MX[5], text: '9:11:05 AM' }, { x: MX[6], text: 'RUA TESTE, 10' }] },
+    { y: 441, cells: [{ x: MX[0], text: 'CLIENTE UM' }, { x: MX[3], text: '111.111.111-11' }, { x: MX[12], text: '1' }] },
+    // Caso data com hora acoplada e mês/dia de 1 dígito: "11/6/2026 10:25:00" -> "06/11/2026"
+    {
+      y: 422,
+      cells: [
+        { x: MX[0], text: '2.796.450.031-02' },
+        { x: MX[1], text: 'MED_US_2' },
+        { x: MX[2], text: '03' },
+        { x: MX[3], text: '1800' },
+        { x: MX[5], text: '11/6/2026 10:25' },
+        { x: MX[7], text: '2' },
+        { x: MX[8], text: '2' },
+        { x: MX[9], text: '200' },
+        { x: MX[10], text: '230' },
+        { x: MX[12], text: '00' },
+      ],
+    },
+    { y: 410, cells: [{ x: MX[6], text: 'RUA TESTE, 20' }] },
+    { y: 398, cells: [{ x: MX[0], text: 'CLIENTE DOIS' }, { x: MX[3], text: '222.222.222-22' }, { x: MX[12], text: '1' }] },
+    // Caso misto com 1 linha p1 > 12 (25/11/2026): NÃO pode estragar 11/12/2026 do PDF!
+    {
+      y: 379,
+      cells: [
+        { x: MX[0], text: '2.796.450.032-02' },
+        { x: MX[1], text: 'MED_US_3' },
+        { x: MX[2], text: '03' },
+        { x: MX[3], text: '1800' },
+        { x: MX[5], text: '25/11/2026' },
+        { x: MX[6], text: '11:40' },
+        { x: MX[7], text: '3' },
+        { x: MX[8], text: '3' },
+        { x: MX[9], text: '300' },
+        { x: MX[10], text: '350' },
+        { x: MX[12], text: '00' },
+      ],
+    },
+    { y: 367, cells: [{ x: MX[6], text: 'RUA TESTE, 30' }] },
+    { y: 355, cells: [{ x: MX[0], text: 'CLIENTE TRES' }, { x: MX[3], text: '333.333.333-33' }, { x: MX[12], text: '1' }] },
+  ];
+  const mdyModelWb = new ExcelJS.Workbook();
+  const mdyModelRg = mdyModelWb.addWorksheet('RGeral');
+  RELATORIO_GERAL_HEADERS.forEach((h, i) => {
+    mdyModelRg.getRow(1).getCell(i + 1).value = h;
+  });
+  const mdyModelHr = mdyModelWb.addWorksheet('Hr');
+  CONTROLE_HORARIO_HEADERS.forEach((h, i) => {
+    mdyModelHr.getRow(5).getCell(i + 1).value = h;
+  });
+  const mdyModelBuf = Buffer.from(await mdyModelWb.xlsx.writeBuffer());
+
+  const mdyPdfBuf = await buildPdfTableBuffer([mdyPdfPage]);
+  const mdyPdfRes = await processCemigWorkbook(mdyPdfBuf, null, {
+    matrizFileName: 'Matriz_MDY.pdf',
+    modeloRGeralBuffer: mdyModelBuf,
+    modeloRGeralFileName: 'Modelo_RelatorioGeral.xlsx',
+  });
+
+  const mdyOutWb = new ExcelJS.Workbook();
+  await mdyOutWb.xlsx.load(new Uint8Array(mdyPdfRes.outputBuffer).buffer);
+  const mdyWs = mdyOutWb.getWorksheet('ControleLeitura')!;
+  const mdyChWs = mdyOutWb.getWorksheet('Controle Horario')!;
+
+  const mdyDatesMap = new Map<string, { val: unknown; hora: unknown; numFmt?: string; type: ExcelJS.ValueType }>();
+  for (let r = 2; r <= mdyWs.rowCount; r++) {
+    const med = String(mdyWs.getRow(r).getCell(2).value ?? '');
+    const c = mdyWs.getRow(r).getCell(9);
+    const h = mdyWs.getRow(r).getCell(10);
+    mdyDatesMap.set(med, { val: c.value, hora: h.value, numFmt: c.numFmt, type: c.type });
+  }
+  assert.equal(mdyDatesMap.get('MED_US_2')?.val, '06/11/2026', '11/6/2026 10:25 -> 06/11/2026');
+  assert.equal(mdyDatesMap.get('MED_US_2')?.hora, '10:25', 'HORA recuperada em HH:MM');
+  assert.equal(mdyDatesMap.get('MED_US_1')?.val, '12/11/2026', '11/12/2026 -> 12/11/2026 mesmo com p1>12 em outra linha');
+  assert.equal(mdyDatesMap.get('MED_US_1')?.hora, '09:11', 'HORA mantida em HH:MM');
+  assert.equal(mdyDatesMap.get('MED_US_3')?.val, '25/11/2026', '25/11/2026 preservado como 25/11/2026');
+  for (const [med, info] of mdyDatesMap.entries()) {
+    assert.equal(typeof info.val, 'string', `${med} DATA deve ser string`);
+    assert.equal(info.numFmt, '@', `${med} DATA deve ter numFmt '@'`);
+  }
+  assert.equal(mdyChWs.getCell('B2').value, '06/11/2026', 'Controle Horario deve usar dd/mm/aaaa');
+  assert.equal(mdyChWs.getCell('B3').value, '12/11/2026', 'Controle Horario deve usar dd/mm/aaaa (12/11/2026)');
+  assert.equal(mdyChWs.getCell('B2').numFmt, '@', 'Controle Horario Data deve ser texto @');
+
+  assert.ok(mdyPdfRes.relatorioGeralBuffer, 'Relatorio Geral deve ser gerado no teste de DATA');
+  const mdyRgWb = new ExcelJS.Workbook();
+  await mdyRgWb.xlsx.load(new Uint8Array(mdyPdfRes.relatorioGeralBuffer).buffer);
+  const mdyRgWs = mdyRgWb.getWorksheet('RGeral')!;
+  const mdyHrWs = mdyRgWb.getWorksheet('Hr')!;
+  assert.equal(mdyRgWs.getCell('J3').value, '06/11/2026', 'RGeral col J deve receber 06/11/2026');
+  assert.equal(mdyRgWs.getCell('J4').value, '12/11/2026', 'RGeral col J deve receber 12/11/2026');
+  assert.equal(mdyHrWs.getCell('B6').value, '06/11/2026', 'Hr col B deve receber 06/11/2026');
+  assert.equal(mdyHrWs.getCell('B7').value, '12/11/2026', 'Hr col B deve receber 12/11/2026');
+
+  // Testar também Excel com célula Date nativa formatada em dd/mm/yyyy (serial 46338 = 12/11/2026)
+  const dateCellWb = new ExcelJS.Workbook();
+  const dateCellWs = dateCellWb.addWorksheet('Leitura');
+  const setDc = (r: number, c: number, v: ExcelJS.CellValue, fmt?: string) => {
+    const cell = dateCellWs.getRow(r).getCell(c);
+    cell.value = v;
+    if (fmt) cell.numFmt = fmt;
+  };
+  setDc(1, 1, 'CEMIG Distribuição S.A.');
+  setDc(2, 1, 'Seqüência de Leitura Executada');
+  setDc(3, 1, 'Unidade de Leitura: 09102801');
+  setDc(4, 1, 'Leiturista: 5JL');
+  setDc(5, 1, 'Unidade'); setDc(5, 2, 'Medidor'); setDc(5, 3, 'T. Reg'); setDc(5, 4, 'OC');
+  setDc(5, 6, 'Data'); setDc(5, 7, 'Hora'); setDc(5, 10, 'Leit. Ant.'); setDc(5, 11, 'Leit. Exec'); setDc(5, 13, 'Apres.');
+  setDc(6, 1, 'Consumidora');
+  setDc(7, 1, 'Cliente'); setDc(7, 7, 'Endereço'); setDc(7, 13, 'Qtd Dig.');
+  setDc(8, 1, '2.796.450.040-02'); setDc(8, 2, 'MED_DATE_SERIAL'); setDc(8, 3, '03'); setDc(8, 4, '1800');
+  setDc(8, 6, new Date(Date.UTC(2026, 10, 12)), 'dd/mm/yyyy'); // 12/11/2026 armazenado como Date nativo
+  setDc(8, 7, '09:15'); setDc(8, 10, '10'); setDc(8, 11, '20'); setDc(8, 13, '00');
+  setDc(9, 7, 'RUA SERIAL, 10');
+  setDc(10, 1, 'CLIENTE SERIAL'); setDc(10, 13, '1');
+  setDc(11, 1, '2.796.450.041-02'); setDc(11, 2, 'MED_DATE_US_STR'); setDc(11, 3, '03'); setDc(11, 4, '1800');
+  setDc(11, 6, '11/12/2026', '@');
+  setDc(11, 7, '09:30'); setDc(11, 10, '20'); setDc(11, 11, '35'); setDc(11, 13, '00');
+  setDc(12, 7, 'RUA SERIAL, 20');
+  setDc(13, 1, 'CLIENTE US'); setDc(13, 13, '1');
+  const dateCellBuf = Buffer.from(await dateCellWb.xlsx.writeBuffer());
+  const dateCellRes = await processCemigWorkbook(dateCellBuf, null);
+  assert.equal(dateCellRes.preview.rows[0][8], '12/11/2026', 'Célula Date nativa dd/mm/yyyy (12/11/2026) NÃO pode inverter para 11/12/2026');
+  assert.equal(dateCellRes.preview.rows[1][8], '12/11/2026', 'Célula texto MM/DD/YYYY (11/12/2026) deve converter para 12/11/2026');
+
+  console.log('✅ Teste 16 (Conversão DATA MM/DD/YYYY -> dd/mm/aaaa texto em PDF/Excel e todas as abas) passou!');
 }
 
 runTests().catch((err) => {
